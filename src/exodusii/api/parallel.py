@@ -1272,8 +1272,9 @@ class ParallelExodusFile:
             ``"node"``, ``"element"``).
         time : TimeSelector, optional
             Time selector.  ``None`` returns the full time history.  An
-            integer is interpreted as a one-based time-step index.  A float
-            is matched to the nearest available time value.
+            integer is a zero-based time index (negative counts from the
+            end), as in :meth:`ExodusFile.values`.  A float is matched to the
+            nearest available time value.
         block : int, optional
             Backward-compatible alias for *block_id*.  Ignored when *block_id*
             is also supplied.

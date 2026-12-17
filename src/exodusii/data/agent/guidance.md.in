@@ -24,7 +24,8 @@ This repository uses exodusii to read, write, compare, and query Exodus II finit
 
 - Run `python -m exodusii inspect` and `python -m exodusii variables` before guessing variable, block, or set names.
 - Prefer the JSON commands (`query`, `stats`, `region-stats`, `blocks`, `sets`, `times`) over parsing `exoread`, `ncdump`, or other text output.
-- Use `stats` for large arrays and `query` only for small extracted tables; `query` truncates by default.
+- Use `stats` for large arrays and `query` only for small extracted tables; `query` truncates by default (100 rows) and supports only global, node and element variables, so use `stats` for edge, face and set variables.
+- The JSON commands read one file: given one piece of a decomposed set they read only that piece. Join a set with `exodusii.ParallelExodusFile` in Python, or read it as a table with `python -m exodusii read 'run.exo.4.*'`.
 - Use `python -m exodusii diff GOLD TEST` (or `exodusii.diff`) for baseline comparison instead of hand-rolled array checks.
 - Prefer the modern API (`exodusii.ExodusFile`, `exodusii.ExodusWriter`, `exodusii.ParallelExodusFile`) in new code; use the legacy `ExodusIIFile` API only for existing callers.
 

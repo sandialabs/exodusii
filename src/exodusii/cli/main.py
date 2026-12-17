@@ -38,7 +38,7 @@ from exodusii.cli.times import Times
 from exodusii.cli.tracers import Tracers
 from exodusii.cli.variables import Variables
 
-__all__ = ["main"]
+__all__ = ["build_parser", "main"]
 
 # Ordered list of Command subclasses.  Order controls help / subcommand listing.
 _COMMANDS: list[type[Command]] = [
@@ -59,8 +59,8 @@ _COMMANDS: list[type[Command]] = [
 ]
 
 
-def main(argv: list[str] | None = None, *, file: TextIO | None = None) -> int:
-    """Run the JSON-oriented ``python -m exodusii`` CLI."""
+def build_parser() -> tuple[argparse.ArgumentParser, dict[str, Command]]:
+    """Return the ``python -m exodusii`` parser and its ``{name: Command}`` registry."""
     parser = argparse.ArgumentParser(
         prog="python -m exodusii", description="Machine-readable JSON tools for ExodusII databases."
     )
@@ -74,6 +74,11 @@ def main(argv: list[str] | None = None, *, file: TextIO | None = None) -> int:
         sub = subparsers.add_parser(name, help=cls.__doc__.splitlines()[0] if cls.__doc__ else None)
         cls.setup_parser(sub)
         registry[name] = cmd
+    return parser, registry
 
+
+def main(argv: list[str] | None = None, *, file: TextIO | None = None) -> int:
+    """Run the JSON-oriented ``python -m exodusii`` CLI."""
+    parser, registry = build_parser()
     args = parser.parse_args(argv)
     return registry[args.command].execute(parser, args, file=file)

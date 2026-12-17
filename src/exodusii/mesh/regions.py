@@ -170,9 +170,10 @@ class Quad(_RegionOps):
 class Cylinder(_RegionOps):
     """Closed finite cylinder.
 
-    In 2-D this behaves as a capsule around a line segment. In 3-D this is a
-    finite circular cylinder with spherical-cap style endpoint inclusion because
-    containment is based on distance to the segment.
+    A point is inside when it projects onto the segment ``p1 -> p2`` and lies
+    within ``radius`` of its axis, boundary included.  In 3-D this is a
+    flat-capped circular cylinder; in 2-D it is a rectangle of half-width
+    ``radius`` about the segment.
     """
 
     p1: FloatArray
@@ -470,7 +471,7 @@ def quad(p1: npt.ArrayLike, p2: npt.ArrayLike, p3: npt.ArrayLike, p4: npt.ArrayL
 
 
 def cylinder(p1: npt.ArrayLike, p2: npt.ArrayLike, radius: float) -> Cylinder:
-    """Create a closed finite cylinder/capsule."""
+    """Create a closed, flat-capped finite cylinder (a rectangle in 2-D)."""
 
     return Cylinder(p1, p2, radius)
 

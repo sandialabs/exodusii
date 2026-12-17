@@ -227,6 +227,11 @@ class Lineout:
     ) -> tuple[list[str], npt.NDArray[np.float64]]:
         if data.ndim != 2:
             raise ValueError("lineout data must be two-dimensional")
+        if len(header) != data.shape[1]:
+            # A mismatch would silently drop and relabel the wrong columns.
+            raise ValueError(
+                f"lineout header has {len(header)} names but data has {data.shape[1]} columns"
+            )
 
         output_header = list(header)
         output_data = np.asarray(data, dtype=np.float64).copy()

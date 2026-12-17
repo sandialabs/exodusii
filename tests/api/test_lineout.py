@@ -181,3 +181,10 @@ def test_apply_does_not_cache_automatic_tolerance() -> None:
     # Second dataset is much smaller: a cached 0.1 tolerance would keep y=0.05.
     _, small = lo.apply(header, np.asarray([[0.0, 0.0, 1.0], [0.0, 0.05, 2.0], [0.0, 1.0, 3.0]]))
     assert small.tolist() == [[0.0, 1.0]]
+
+
+def test_apply_rejects_header_that_does_not_match_data() -> None:
+    # A 3-D header with 2-D data used to mislabel the returned columns silently.
+    data = np.array([[0.0, 0.5, 1.0], [1.0, 0.5, 2.0]])
+    with pytest.raises(ValueError, match="4 names but data has 3 columns"):
+        Lineout(y=0.5).apply(["COORDX", "COORDY", "COORDZ", "T"], data)

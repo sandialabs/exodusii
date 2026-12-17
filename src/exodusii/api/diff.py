@@ -324,10 +324,13 @@ class DiffOptions:
         *differences* after matching).  Only used when
         ``coordinate_matching=True``.  Default: absolute ``1e-6``.
     require_unique_mapping
-        When ``True`` (default), raise
-        :class:`~exodusii.mesh.matching.MeshMatchError` if any node or
-        element cannot be uniquely matched within ``matching_tolerance``.
-        When ``False``, issue a warning and continue with a partial map.
+        When ``True`` (default), a node or element that cannot be uniquely
+        matched within ``matching_tolerance`` makes the comparison fail:
+        :func:`diff` does not raise, it records a ``"mesh matching failed:
+        ..."`` entry in :attr:`DiffResult.errors` (and leaves
+        ``unmatched_nodes``/``unmatched_elems`` at 0, since no map was built).
+        When ``False``, issue a :class:`UserWarning` and continue with a
+        partial map; ``unmatched_nodes``/``unmatched_elems`` give the counts.
         Only used when ``coordinate_matching=True``.
     match_ids
         If true (default, SEACAS exodiff ``-match_ids``), nodes and elements

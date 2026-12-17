@@ -54,9 +54,9 @@ class Query(Command):
             default=None,
             metavar="N",
             help=(
-                "Open only the Nth file as a single-piece reader instead of aggregating. "
-                "Useful for reading global scalars from one small decomposed component "
-                "without opening the full joined file. Zero-based index into the file argument."
+                "Read only the Nth (zero-based) file of the sorted glob FILE, e.g. "
+                "'run.exo.96.*'. This command never joins a decomposed set; use this to "
+                "read global scalars from one small component."
             ),
         )
         query_index = parser.add_mutually_exclusive_group()

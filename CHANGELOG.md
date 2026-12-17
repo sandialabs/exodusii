@@ -157,6 +157,29 @@ and uses semantic versioning once versioned releases are established.
 
 ### Fixed
 
+- `Lineout.apply` raises `ValueError` when the header and the data have different column
+  counts. It used to drop and relabel the wrong columns silently, for example with a
+  3-D header on a 2-D mesh.
+- The agent skills and the capabilities dataset were checked against the code and
+  corrected:
+  - `query` supports only g/n/e variables.
+  - The JSON commands do not join decomposed sets.
+  - `diff()` records mesh-matching failures in `errors` rather than raising, and `-x`
+    does not skip time values.
+  - `DiffResult.differences` is documented.
+  - The Python API does not take `index:N`.
+  - `Cylinder` is flat-capped (a rectangle in 2-D).
+  - The writer leaves undefined blocks as -1 placeholders.
+  - The parallel ID-map warning covers only node and element maps.
+  - The `commands` topic lists `region-stats`, `tracers`, `read` and `install-skills`.
+  - New sections cover call order, region algebra, `where=` grammar, tolerance
+    formulas, the legacy API and others.
+- `tests/cli/test_skill_commands.py` parses every `python -m exodusii` command quoted in
+  the skills, the capabilities and the guidance template, and resolves every quoted
+  `learn` lookup.
+- Docstrings: `Cylinder` (flat caps, not a capsule), `ParallelExodusFile.values` (integer
+  `time=` is zero-based), `diff`'s `require_unique_mapping`, and the `--piece` help of
+  `query`/`stats`, which no longer implies that the commands join decomposed sets.
 - Fixed legacy `exodusii.region` access after plain `import exodusii`.
 - Fixed legacy parallel `storage_type()` method compatibility using callable
   string behavior.
