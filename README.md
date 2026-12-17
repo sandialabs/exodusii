@@ -389,15 +389,16 @@ python -m exodusii learn skills exodusii-geometry
 To install exodusii guidance and skills into a repository for coding agents:
 
 ```bash
-python -m exodusii agent bootstrap            # .agent/exodusii/{BOOTSTRAP,INDEX}.md + skills/
-python -m exodusii agent bootstrap opencode   # generic layout + .opencode/skills/<skill>/SKILL.md
-python -m exodusii agent bootstrap claude     # CLAUDE.md + .claude/skills/<skill>/SKILL.md
-python -m exodusii agent bootstrap claude --append  # merge into an existing CLAUDE.md
+python -m exodusii install-skills              # AGENTS.md + .agents/skills/<skill>/SKILL.md
+python -m exodusii install-skills --opencode   # AGENTS.md + .opencode/skills/<skill>/SKILL.md
+python -m exodusii install-skills --claude     # CLAUDE.md + .claude/skills/<skill>/SKILL.md
+python -m exodusii install-skills --all        # all three
 ```
 
-`--brief` writes only the bootstrap file, `--force` overwrites unmanaged files,
-and `-C DIR` writes into another directory. Re-running refreshes files the
-command previously wrote.
+Only the exodusii section of `CLAUDE.md` or `AGENTS.md` (between `BEGIN`/`END EXODUSII
+GUIDANCE` comments) is replaced, or appended if the file has none; the rest of the file
+is left alone. Skill files are always rewritten. `-C DIR` writes into another directory.
+Re-run after upgrading exodusii to refresh the guidance.
 
 ---
 

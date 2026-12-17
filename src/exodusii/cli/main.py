@@ -23,12 +23,12 @@ import argparse
 from typing import TextIO
 
 from exodusii.cli._command import Command
-from exodusii.cli.agent import Agent
 from exodusii.cli.blocks import Blocks
 from exodusii.cli.examples import Examples
 from exodusii.cli.exodiff import Diff
 from exodusii.cli.exoread import Read
 from exodusii.cli.inspect import Inspect
+from exodusii.cli.install_skills import InstallSkills
 from exodusii.cli.learn import Learn
 from exodusii.cli.query import Query
 from exodusii.cli.region_stats import RegionStats
@@ -53,7 +53,7 @@ _COMMANDS: list[type[Command]] = [
     Examples,
     Tracers,
     Learn,
-    Agent,
+    InstallSkills,
     Read,
     Diff,
 ]

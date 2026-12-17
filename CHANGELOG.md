@@ -129,9 +129,11 @@ and uses semantic versioning once versioned releases are established.
   - flat-capped cylinder
   - bounded and unbounded time domains
 - Added lineout support for structured-array and dense-array tabular data.
-- Added `python -m exodusii agent bootstrap [generic|opencode|claude]` to write
-  repo-local agent guidance (`.agent/exodusii/`, `CLAUDE.md`) and install the
-  static skills as `SKILL.md` files, mirroring `canary agent bootstrap`.
+- Added `python -m exodusii install-skills [--claude] [--opencode] [--generic] [--all]`,
+  mirroring `canary install-skills`.  It installs the static skills as `SKILL.md` files
+  (`.claude/skills/`, `.opencode/skills/`, `.agents/skills/`) and refreshes the exodusii
+  section of `CLAUDE.md` or `AGENTS.md`, between `<!-- BEGIN EXODUSII GUIDANCE -->` and
+  `<!-- END EXODUSII GUIDANCE -->`, leaving the rest of the file alone.
 
 ### Changed
 

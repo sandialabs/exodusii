@@ -166,12 +166,14 @@ documentation::
     python -m exodusii learn skills exodusii-comparison .body
 
 To install the same guidance and skills into a repository for coding agents,
-use ``agent bootstrap``::
+use ``install-skills``::
 
-    python -m exodusii agent bootstrap            # .agent/exodusii/...
-    python -m exodusii agent bootstrap opencode   # + .opencode/skills/<skill>/SKILL.md
-    python -m exodusii agent bootstrap claude     # CLAUDE.md + .claude/skills/<skill>/SKILL.md
+    python -m exodusii install-skills              # AGENTS.md + .agents/skills/<skill>/SKILL.md
+    python -m exodusii install-skills --opencode   # AGENTS.md + .opencode/skills/<skill>/SKILL.md
+    python -m exodusii install-skills --claude     # CLAUDE.md + .claude/skills/<skill>/SKILL.md
+    python -m exodusii install-skills --all        # all three
 
-Pass ``--append`` with the ``claude`` target to merge the guidance into an
-existing ``CLAUDE.md``, ``--brief`` to write only the bootstrap file, and
-``--force`` to overwrite files the command did not create.
+Only the exodusii section of ``CLAUDE.md`` or ``AGENTS.md``, between ``<!-- BEGIN
+EXODUSII GUIDANCE -->`` and ``<!-- END EXODUSII GUIDANCE -->``, is replaced (or appended
+if the file has none); the rest of the file is left alone.  Skill files are always
+rewritten, and ``-C DIR`` writes into another directory.
