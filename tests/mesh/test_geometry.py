@@ -292,8 +292,6 @@ def test_vectorized_volumes_equal_element_volumes(element_type: str, nodes: int)
     np.testing.assert_array_equal(element_volumes(element_type, conn, coords), expected)
 
 
-def test_nodal_volumes_count_a_repeated_node_once() -> None:
+def test_nodal_volumes_conserve_the_volume_of_a_collapsed_element() -> None:
     coords = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
-    np.testing.assert_allclose(
-        nodal_volumes("quad4", [[0, 1, 2, 2]], coords), [0.125, 0.125, 0.125]
-    )
+    np.testing.assert_allclose(nodal_volumes("quad4", [[0, 1, 2, 2]], coords), [0.125, 0.125, 0.25])

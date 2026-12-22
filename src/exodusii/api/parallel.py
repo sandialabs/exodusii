@@ -1173,7 +1173,7 @@ class ParallelExodusFile:
 
         gid_parts: list[npt.NDArray[np.int64]] = []
         side_parts: list[npt.NDArray[np.int64]] = []
-        factor_parts: list[npt.NDArray[np.float64] | None] = []
+        factor_parts: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.int64]] | None] = []
         name = ""
 
         for file_index, file in enumerate(self._files):
@@ -1188,13 +1188,16 @@ class ParallelExodusFile:
             gid_parts.append(self._local_set_global_labels(file_index, side_set, Entity.SIDE_SET))
             side_parts.append(np.asarray(side_set.sides, dtype=np.int64))
             factors = side_set.dist_facts
-            if factors is not None:
-                # One row of per-node factors for each side.
-                count = len(side_set.elems)
-                per_side = len(factors) // count
-                factors = np.asarray(factors[: count * per_side], dtype=np.float64)
-                factors = factors.reshape(count, per_side)
-            factor_parts.append(factors)
+            if factors is None:
+                factor_parts.append(None)
+                continue
+            counts = file._side_factor_counts(side_set)
+            if counts is None:
+                raise ExodusConsistencyError(
+                    f"side_set {set_id} in {file.path}: cannot assign {len(factors)} "
+                    f"distribution factors to {len(side_set.elems)} sides"
+                )
+            factor_parts.append((np.asarray(factors, dtype=np.float64), counts))
 
         if not gid_parts:
             raise ExodusLookupError(f"side_set ID {set_id} not found")
@@ -1212,7 +1215,8 @@ class ParallelExodusFile:
             keep = kept[start : start + len(gids)]
             start += len(gids)
             if factors is not None and keep.any():
-                kept_factors.append(factors[keep].reshape(-1))
+                values, counts = factors
+                kept_factors.append(values[np.repeat(keep, counts)])
 
         elements = elements[kept]
         sides = sides[kept]
@@ -1390,6 +1394,7 @@ class ParallelExodusFile:
         else:
             output = np.full(len(entries), fill, dtype=np.float64)
 
+        offset = 0
         for file_index, file in enumerate(self._files):
             if not self._file_set_is_active(file, on, set_id):
                 continue
@@ -1399,12 +1404,17 @@ class ParallelExodusFile:
             _, local_extra = _set_value_keys(local_set, on)
             local_values = file.values(name, on=on, set_id=set_id, time=time, fill=fill)
 
-            # Rows of the aggregate set holding each local (label, side).
-            count = len(entries)
-            codes = _pair_codes(
-                np.concatenate([entries, local_labels]), np.concatenate([extra, local_extra])
-            )
-            rows = _positions(codes[count:], codes[:count])
+            if on in {Entity.NODE_SET, Entity.SIDE_SET}:
+                # Rows of the deduplicated set holding each local (label, side).
+                count = len(entries)
+                codes = _pair_codes(
+                    np.concatenate([entries, local_labels]), np.concatenate([extra, local_extra])
+                )
+                rows = _positions(codes[count:], codes[:count])
+            else:
+                # Other sets keep every entry, repeats included, in file order.
+                rows = np.arange(offset, offset + len(local_labels))
+                offset += len(local_labels)
             output[..., rows] = local_values[..., : len(rows)]
 
         return output

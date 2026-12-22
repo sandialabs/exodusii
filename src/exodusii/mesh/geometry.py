@@ -287,32 +287,24 @@ def nodal_volumes(
     connectivity = _connectivity_array(conn)
     coordinate_array = _coordinate_array(coords)
 
-    if num_nodes is None:
-        num_nodes = coordinate_array.shape[0]
-    if num_nodes < 0:
+    count = len(coordinate_array) if num_nodes is None else int(num_nodes)
+    if count < 0:
         raise ValueError("num_nodes must be nonnegative")
 
-    if connectivity.size and np.max(connectivity) >= num_nodes:
+    if connectivity.size and np.max(connectivity) >= count:
         raise IndexError("connectivity references a node outside num_nodes")
 
     volumes = element_volumes(element_type, connectivity, coordinate_array)
-    nodal = np.zeros(num_nodes, dtype=np.float64)
+    nodal = np.zeros(count, dtype=np.float64)
 
     if connectivity.size == 0:
         return nodal
 
-    nodes = np.where(connectivity < 0, connectivity + num_nodes, connectivity)
+    nodes = np.where(connectivity < 0, connectivity + count, connectivity)
     weights = np.repeat((volumes / nodes.shape[1])[:, np.newaxis], nodes.shape[1], axis=1)
 
-    # A node repeated within a collapsed element receives a single share.
-    ordered = np.sort(nodes, axis=1)
-    collapsed = np.nonzero(np.any(ordered[:, 1:] == ordered[:, :-1], axis=1))[0]
-    for column in range(1, nodes.shape[1] if len(collapsed) else 0):
-        rows = nodes[collapsed]
-        repeated = np.any(rows[:, :column] == rows[:, column : column + 1], axis=1)
-        weights[collapsed[repeated], column] = 0.0
-
-    nodal += np.bincount(nodes.reshape(-1), weights=weights.reshape(-1), minlength=num_nodes)
+    # A node repeated within a collapsed element receives a share per occurrence.
+    nodal += np.bincount(nodes.reshape(-1), weights=weights.reshape(-1), minlength=count)
     return nodal
 
 

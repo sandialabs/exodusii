@@ -41,6 +41,7 @@ from exodusii.core.time import resolve_time
 from exodusii.io.backend import FileMode
 from exodusii.io.backend import NetCDFBackend
 from exodusii.io.netcdf4_backend import NetCDF4Backend
+from exodusii.mesh.elements import side_node_count
 
 
 class ExodusFile:
@@ -568,6 +569,43 @@ class ExodusFile:
             extra_entries=extra_entries,
             distribution_values=dist_array,
         )
+
+    def _side_factor_counts(self, side_set: SetInfo) -> npt.NDArray[np.int64] | None:
+        """Return how many distribution factors each side of a side set owns.
+
+        A side owns one factor per node, so sides of mixed shape (wedges,
+        pyramids, shells, several element types) own different numbers.
+        Returns ``None`` if the stored factors cannot be assigned to sides.
+        """
+
+        factors = side_set.dist_facts
+        if side_set.elems is None or side_set.sides is None or factors is None:
+            return None
+        elements = np.asarray(side_set.elems, dtype=np.int64) - 1
+        sides = np.asarray(side_set.sides, dtype=np.int64)
+        count = len(elements)
+
+        counts = np.zeros(count, dtype=np.int64)
+        start = 0
+        spec = block_spec(Entity.ELEMENT_BLOCK)
+        for index, block_id in enumerate(self.element_block_ids(), start=1):
+            stop = start + self.dimension_size(spec.object_count_dimension(index), default=0)
+            rows = np.nonzero((elements >= start) & (elements < stop))[0]
+            start = stop
+            if not len(rows):
+                continue
+            block = self.element_block(int(block_id))
+            for side in np.unique(sides[rows]):
+                nodes = side_node_count(
+                    block.element_type, block.nodes_per_entity, int(side), dimension=self.dimension
+                )
+                counts[rows[sides[rows] == side]] = nodes or 0
+
+        if np.all(counts > 0) and int(counts.sum()) == len(factors):
+            return counts
+        if count and len(factors) % count == 0:
+            return np.full(count, len(factors) // count, dtype=np.int64)
+        return None
 
     def init_params(self) -> InitParams:
         """Return top-level initialization parameters for the database.

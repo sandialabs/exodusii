@@ -37,7 +37,8 @@ Limitations
 * Both files must have the same total node count and element count.
 * Duplicate coordinate positions (two distinct nodes at the same location)
   will produce an ambiguous match; the closest-by-Euclidean-distance
-  candidate wins with a warning emitted.
+  candidate wins with a warning emitted.  If two items then share a match,
+  matching fails unless ``require_unique_mapping=False``.
 * Sideset face-ordinal remapping after element reordering is detected but
   not corrected; a warning is emitted for each affected set.
 """
@@ -337,6 +338,17 @@ def build_mesh_map(
                 f"{unmatched_elems} unmatched element(s) (first few file-2 indices: {bad})"
             )
         raise MeshMatchError("Coordinate-based mesh matching failed: " + "; ".join(msg_parts))
+
+    if require_unique_mapping:
+        for kind, mapping in (("node", node_map), ("element", elem_map)):
+            uses = np.bincount(mapping, minlength=1)
+            if uses.max() > 1:
+                shared = np.nonzero(uses[mapping] > 1)[0]
+                raise MeshMatchError(
+                    f"Coordinate-based mesh matching failed: {len(shared)} {kind}(s) share a "
+                    f"match with another {kind} at the same position "
+                    f"(first few file-2 indices: {shared[:5].tolist()})"
+                )
 
     if unmatched_nodes > 0:
         warnings.warn(

@@ -1772,6 +1772,15 @@ def _compare_set_variables(
             _record(result, opts, vd)
 
 
+def _reorder_side_factors(factors: np.ndarray, counts: np.ndarray, order: np.ndarray) -> np.ndarray:
+    """Reorder factors by side, where side ``i`` owns ``counts[i]`` of them."""
+
+    starts = np.cumsum(counts) - counts
+    lengths = counts[order]
+    within = np.arange(int(lengths.sum())) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+    return factors[np.repeat(starts[order], lengths) + within]
+
+
 def _compare_sideset_distribution_factors(
     exo1: ExodusFile,
     exo2: ExodusFile,
@@ -1801,22 +1810,21 @@ def _compare_sideset_distribution_factors(
         df2 = np.asarray(df2, dtype=np.float64)
         n1 = info1.count
         n2 = info2.count
-        if n1 != n2 or len(df1) != len(df2) or n1 == 0 or len(df1) % n1:
+        counts1 = exo1._side_factor_counts(info1)
+        counts2 = exo2._side_factor_counts(info2)
+        if n1 != n2 or len(df1) != len(df2) or counts1 is None or counts2 is None:
             result.differences.append(
                 f"side_set {set_id}: distribution factor counts differ ({len(df1)} != {len(df2)})"
             )
             continue
-        per_side = len(df1) // n1
         sorted1 = _sorted_set_entries(exo1, Entity.SIDE_SET, int(set_id), elem_map=elem_map)
         sorted2 = _sorted_set_entries(exo2, Entity.SIDE_SET, int(set_id))
-        rows1 = df1.reshape(n1, per_side)
-        rows2 = df2.reshape(n2, per_side)
         if sorted1 is not None and sorted2 is not None and np.array_equal(sorted1[0], sorted2[0]):
-            rows1 = rows1[sorted1[1]]
-            rows2 = rows2[sorted2[1]]
+            df1 = _reorder_side_factors(df1, counts1, sorted1[1])
+            df2 = _reorder_side_factors(df2, counts2, sorted2[1])
         vd = _compare_variable_series(
-            rows1.reshape(1, -1),
-            rows2.reshape(1, -1),
+            df1.reshape(1, -1),
+            df2.reshape(1, -1),
             opts.sideset_df_tolerance,
             ent=Entity.SIDE_SET,
             name="distribution factors",
