@@ -173,7 +173,8 @@ def element_volumes(
     volumes = np.empty(connectivity.shape[0], dtype=np.float64)
     remaining: npt.NDArray[np.intp] = np.arange(len(connectivity))
     if connectivity.size:
-        # Vectorised fast paths; bit-identical to element_factory(...).volume.
+        # Vectorised fast paths, evaluated in the same order as
+        # element_factory(...).volume.
         remaining = _batch_volumes(element_type, connectivity, coordinate_array, volumes)
 
     for index in remaining:
@@ -215,10 +216,8 @@ def _batch_volumes(
 
     if cls is Tet4 and dimension == 3:
         a, b, c, d = (corner_coords[:, i] for i in range(4))
-        u = a - d
-        normal = np.cross(b - d, c - d)
-        triple = u[:, 0] * normal[:, 0] + u[:, 1] * normal[:, 1] + u[:, 2] * normal[:, 2]
-        volumes[:] = np.abs(triple) / 6.0
+        # vecdot rounds like the scalar np.dot, which may use fused multiply-add.
+        volumes[:] = np.abs(np.vecdot(a - d, np.cross(b - d, c - d))) / 6.0
         return everything[:0]
 
     return everything

@@ -289,7 +289,12 @@ def test_vectorized_volumes_equal_element_volumes(element_type: str, nodes: int)
         [rng.permutation(15 if row < 5 and nodes <= 15 else 30)[:nodes] for row in range(10)]
     )
     expected = [element_factory(element_type, coords[row]).volume for row in conn]
-    np.testing.assert_array_equal(element_volumes(element_type, conn, coords), expected)
+    result = element_volumes(element_type, conn, coords)
+    if element_type.startswith("tet"):
+        # The triple product's rounding depends on the BLAS kernel.
+        np.testing.assert_allclose(result, expected, rtol=0.0, atol=1e-15)
+    else:
+        np.testing.assert_array_equal(result, expected)
 
 
 def test_nodal_volumes_conserve_the_volume_of_a_collapsed_element() -> None:
