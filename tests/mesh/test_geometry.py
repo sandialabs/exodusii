@@ -5,6 +5,7 @@
 import numpy as np
 import pytest
 
+from exodusii.mesh.elements import element_factory
 from exodusii.mesh.geometry import bounding_box
 from exodusii.mesh.geometry import characteristic_element_length
 from exodusii.mesh.geometry import connected_average
@@ -274,3 +275,28 @@ def _unit_cube_hex() -> np.ndarray:
         ],
         dtype=float,
     )
+
+
+@pytest.mark.parametrize(
+    ("element_type", "nodes"),
+    [("quad4", 4), ("tri3", 3), ("tri6", 6), ("tet4", 4), ("tetra10", 10), ("hex20", 20)],
+)
+def test_vectorized_volumes_equal_element_volumes(element_type: str, nodes: int) -> None:
+    rng = np.random.default_rng(3)
+    coords = rng.random((30, 3))
+    coords[:15, 2] = 0.5  # the first rows are planar, the rest are not
+    conn = np.array(
+        [rng.permutation(15 if row < 5 and nodes <= 15 else 30)[:nodes] for row in range(10)]
+    )
+    expected = [element_factory(element_type, coords[row]).volume for row in conn]
+    result = element_volumes(element_type, conn, coords)
+    if element_type.startswith("tet"):
+        # The triple product's rounding depends on the BLAS kernel.
+        np.testing.assert_allclose(result, expected, rtol=0.0, atol=1e-15)
+    else:
+        np.testing.assert_array_equal(result, expected)
+
+
+def test_nodal_volumes_conserve_the_volume_of_a_collapsed_element() -> None:
+    coords = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
+    np.testing.assert_allclose(nodal_volumes("quad4", [[0, 1, 2, 2]], coords), [0.125, 0.125, 0.25])

@@ -1400,6 +1400,46 @@ def element_class(element_type: str | bytes) -> tuple[type, int]:
         raise ValueError(f"unknown element type {element_type!r}") from None
 
 
+# Nodes on each side, by geometry class and nodes per element; the tuple is
+# (sides 1..n of the first shape, nodes on them, nodes on the remaining sides).
+_SIDE_NODES: dict[type, dict[int, tuple[int, int, int]]] = {
+    Hex8: {8: (6, 4, 0), 9: (6, 4, 0), 20: (6, 8, 0), 27: (6, 9, 0)},
+    Tet4: {4: (4, 3, 0), 8: (4, 4, 0), 10: (4, 6, 0), 11: (4, 6, 0), 14: (4, 7, 0), 15: (4, 7, 0)},
+    Wedge6: {6: (3, 4, 3), 15: (3, 8, 6), 18: (3, 9, 6), 20: (3, 9, 7), 21: (3, 9, 7)},
+    Pyramid5: {5: (4, 3, 4), 13: (4, 6, 8), 14: (4, 6, 9), 18: (4, 7, 9), 19: (4, 7, 9)},
+}
+_SIDE_COUNT: dict[type, int] = {Hex8: 6, Tet4: 4, Wedge6: 5, Pyramid5: 5}
+
+
+def side_node_count(
+    element_type: str | bytes, nodes_per_element: int, side: int, *, dimension: int
+) -> int | None:
+    """Return the number of nodes on an element side, or ``None`` if unknown.
+
+    Sides use the Exodus numbering.  A quad or tri in a 3-D mesh is a shell:
+    sides 1 and 2 are its faces and the remaining sides are its edges.
+    """
+
+    try:
+        cls, corners = element_class(element_type)
+    except ValueError:
+        return None
+
+    if cls in (Quad4, Tri3):
+        edge = 3 if nodes_per_element >= 2 * corners else 2
+        if dimension < 3:
+            return edge if 1 <= side <= corners else None
+        if not 1 <= side <= corners + 2:
+            return None
+        return nodes_per_element if side <= 2 else edge
+
+    layout = _SIDE_NODES.get(cls, {}).get(nodes_per_element)
+    if layout is None or not 1 <= side <= _SIDE_COUNT[cls]:
+        return None
+    first, nodes, other = layout
+    return nodes if side <= first else other
+
+
 def element_factory(element_type: str | bytes, coord: npt.ArrayLike) -> Element:
     """Create an element geometry object from an Exodus element type string.
 

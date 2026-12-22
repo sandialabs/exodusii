@@ -163,6 +163,19 @@ class NetCDF4Backend:
 
         return value
 
+    def read_slice(self, name: str, key: Any, *, default: Any = None) -> Any:
+        """Read only ``variable[key]`` from a numeric variable."""
+
+        self._require_open()
+
+        if name not in self._dataset.variables:
+            return default
+
+        value = self._dataset.variables[name][key]
+        if isinstance(value, np.ma.MaskedArray):
+            value = value.filled(0)
+        return np.asarray(value)
+
     def create_dimension(self, name: str, size: int | None) -> None:
         """Create a dimension."""
 
@@ -228,6 +241,22 @@ class NetCDF4Backend:
                     tuple(indices) if len(indices) == ndim else (*tuple(indices), slice(None))
                 )
                 variable[key] = value
+        except Exception as exc:
+            raise ExodusWriteError(f"failed writing variable {name!r}") from exc
+
+    def write_slice(self, name: str, key: Any, value: Any) -> None:
+        """Write ``variable[key] = value``."""
+
+        self._require_open()
+        self.write_count += 1
+
+        if name not in self._dataset.variables:
+            raise ExodusVariableError(f"variable {name!r} not found")
+
+        variable = self._dataset.variables[name]
+        _check_integer_range(name, variable, value)
+        try:
+            variable[key] = value
         except Exception as exc:
             raise ExodusWriteError(f"failed writing variable {name!r}") from exc
 

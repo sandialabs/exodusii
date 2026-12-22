@@ -11,6 +11,24 @@ and uses semantic versioning once versioned releases are established.
 
 ## Unreleased
 
+### Fixed
+
+- `ParallelExodusFile.values` returned the fill value for all but the last of
+  any repeated entries in edge, face and element sets.
+- Joining or diffing side sets whose sides have different node counts (wedges,
+  pyramids, shells, mixed blocks) dropped or misassigned distribution factors.
+- `nodal_volumes` lost part of the volume of collapsed elements.
+- `build_mesh_map` accepted several items matched to one position despite
+  `require_unique_mapping=True`; it now raises `MeshMatchError`.
+
+### Performance
+
+- Coordinate-based mesh matching no longer scans a plane of points per query.
+- Reading one time step no longer loads the variable's full history.
+- `ParallelExodusFile` aggregates with array indexing instead of per-entity
+  loops, and joins write histories in bounded ranges of time steps.
+- Vectorized polygon regions, nodal volumes, and quad, tri and tet volumes.
+
 ### Added
 
 - Added modern API:

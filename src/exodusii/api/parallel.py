@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,10 +31,14 @@ from exodusii.core.schema import block_spec
 from exodusii.core.schema import variable_spec
 from exodusii.core.schema import variable_value_name
 from exodusii.core.time import TimeSelector
+from exodusii.core.time import resolve_time
 
 logger = logging.getLogger(__name__)
 
 _PACKAGE_DIR = os.path.realpath(str(Path(__file__).resolve().parents[1]))
+
+# Joining moves at most this much of one variable's history at a time.
+_JOIN_BUFFER_BYTES = 256 * 2**20
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,18 +125,17 @@ class ParallelExodusFile:
 
         self._check_consistency()
         self._maps = self._build_file_maps()
-        self._node_gid_to_index = _contiguous_gid_map(
-            np.concatenate([maps.node_lid_to_gid for maps in self._maps])
-        )
-        self._element_gid_to_index = _contiguous_gid_map(
-            np.concatenate([maps.element_lid_to_gid for maps in self._maps])
-        )
-        self._edge_gid_to_index = _contiguous_gid_map_or_empty(
-            [maps.edge_lid_to_gid for maps in self._maps]
-        )
-        self._face_gid_to_index = _contiguous_gid_map_or_empty(
-            [maps.face_lid_to_gid for maps in self._maps]
-        )
+        # Sorted unique global IDs; an ID's position is its 0-based global row.
+        self._node_gids = _unique_ids([maps.node_lid_to_gid for maps in self._maps])
+        self._element_gids = _unique_ids([maps.element_lid_to_gid for maps in self._maps])
+        self._edge_gids = _unique_ids([maps.edge_lid_to_gid for maps in self._maps])
+        self._face_gids = _unique_ids([maps.face_lid_to_gid for maps in self._maps])
+        # Each file's local node -> global row.
+        self._node_rows = [
+            np.searchsorted(self._node_gids, maps.node_lid_to_gid) for maps in self._maps
+        ]
+        self._block_gids_cache: dict[tuple[Entity, int], npt.NDArray[np.int64]] = {}
+        self._block_rows_cache: dict[tuple[int, Entity, int], npt.NDArray[np.intp]] = {}
         self._validate_global_metadata()
 
     @classmethod
@@ -251,7 +255,7 @@ class ParallelExodusFile:
         """
 
         value = self._global_dimension(DimensionName.NUM_NODES_GLOBAL.value)
-        return int(value) if value is not None else len(self._node_gid_to_index)
+        return int(value) if value is not None else len(self._node_gids)
 
     @property
     def edge_count(self) -> int:
@@ -270,7 +274,7 @@ class ParallelExodusFile:
         sequential fallback is used (logged at ``DEBUG`` level).  The fallback
         count is only correct for non-overlapping partitions.
         """
-        return len(self._edge_gid_to_index)
+        return len(self._edge_gids)
 
     @property
     def face_count(self) -> int:
@@ -289,7 +293,7 @@ class ParallelExodusFile:
         sequential fallback is used (logged at ``DEBUG`` level).  The fallback
         count is only correct for non-overlapping partitions.
         """
-        return len(self._face_gid_to_index)
+        return len(self._face_gids)
 
     @property
     def element_count(self) -> int:
@@ -305,7 +309,7 @@ class ParallelExodusFile:
         """
 
         value = self._global_dimension(DimensionName.NUM_ELEMENTS_GLOBAL.value)
-        return int(value) if value is not None else len(self._element_gid_to_index)
+        return int(value) if value is not None else len(self._element_gids)
 
     @property
     def element_block_count(self) -> int:
@@ -601,30 +605,22 @@ class ParallelExodusFile:
         spec = block_spec(location)
 
         block_gids = self._block_object_gids(location, block_id)
-        block_gid_to_row = {gid: row for row, gid in enumerate(block_gids)}
         block = self.block(location, block_id)
         connectivity = np.zeros((len(block_gids), block.nodes_per_entity), dtype=np.int64)
 
         for file_index, file in enumerate(self._files):
             if not self._file_block_is_active(file, location, block_id):
                 continue
-            local_conn = file.block_connectivity(location, block_id, zero_based=False)
-            local_object_gids = self._block_object_gids_for_file(file_index, location, block_id)
-            node_map = self._maps[file_index].node_lid_to_gid
+            local_conn = np.asarray(file.block_connectivity(location, block_id, zero_based=False))
+            rows = self._block_rows(file_index, location, block_id)
+            if not len(rows):
+                continue
+            local_nodes = local_conn[: len(rows)] - 1
 
-            for local_row, object_gid in enumerate(local_object_gids):
-                output_row = block_gid_to_row[int(object_gid)]
-                local_node_ids = local_conn[local_row]
-
-                if labels:
-                    connectivity[output_row] = [
-                        int(node_map[int(local_node_id) - 1]) for local_node_id in local_node_ids
-                    ]
-                else:
-                    connectivity[output_row] = [
-                        self._node_gid_to_index[int(node_map[int(local_node_id) - 1])]
-                        for local_node_id in local_node_ids
-                    ]
+            if labels:
+                connectivity[rows] = self._maps[file_index].node_lid_to_gid[local_nodes]
+            else:
+                connectivity[rows] = self._node_rows[file_index][local_nodes] + 1
 
         return connectivity - 1 if zero_based and not labels else connectivity
 
@@ -803,11 +799,8 @@ class ParallelExodusFile:
 
         for file_index, file in enumerate(self._files):
             local_coords = file.coordinates(time=time, displaced=displaced)
-            node_map = self._maps[file_index].node_lid_to_gid
-
-            for local_index, gid in enumerate(node_map, start=1):
-                global_index = self._node_gid_to_index[int(gid)] - 1
-                coords[global_index] = local_coords[local_index - 1]
+            rows = self._node_rows[file_index]
+            coords[rows] = local_coords[: len(rows)]
 
         return coords
 
@@ -912,9 +905,9 @@ class ParallelExodusFile:
         location = entity(on)
 
         if location is Entity.NODE:
-            return np.asarray(sorted(self._node_gid_to_index), dtype=np.int64)
+            return self._node_gids.copy()
         if location is Entity.ELEMENT:
-            return np.asarray(sorted(self._element_gid_to_index), dtype=np.int64)
+            return self._element_gids.copy()
         if location is Entity.ELEMENT_BLOCK:
             return self.element_block_ids()
         if location is Entity.NODE_SET:
@@ -922,9 +915,9 @@ class ParallelExodusFile:
         if location is Entity.SIDE_SET:
             return self.side_set_ids()
         if location is Entity.EDGE:
-            return np.asarray(sorted(self._edge_gid_to_index), dtype=np.int64)
+            return self._edge_gids.copy()
         if location is Entity.FACE:
-            return np.asarray(sorted(self._face_gid_to_index), dtype=np.int64)
+            return self._face_gids.copy()
 
         raise ExodusInvalidEntityError(f"parallel IDs for {location.value!r} are not implemented")
 
@@ -1093,8 +1086,8 @@ class ParallelExodusFile:
         64
         """
 
-        node_gids: list[int] = []
-        factors_by_gid: dict[int, float] = {}
+        gid_parts: list[npt.NDArray[np.int64]] = []
+        factor_parts: list[npt.NDArray[np.float64]] = []
         any_factors = False
         name = ""
 
@@ -1107,32 +1100,22 @@ class ParallelExodusFile:
             if node_set.nodes is None:
                 continue
 
-            node_map = self._maps[file_index].node_lid_to_gid
+            count = len(node_set.nodes)
+            gid_parts.append(self._local_set_global_labels(file_index, node_set, Entity.NODE_SET))
             local_factors = node_set.dist_facts
-            has_local_factors = local_factors is not None and len(local_factors) == len(
-                node_set.nodes
-            )
-            any_factors = any_factors or has_local_factors
-            for position, local_node_id in enumerate(node_set.nodes):
-                gid = int(node_map[int(local_node_id) - 1])
-                node_gids.append(gid)
-                # As in epu: last processor wins; missing factors are 1.0.
-                factors_by_gid[gid] = (
-                    float(local_factors[position])
-                    if has_local_factors and local_factors is not None
-                    else 1.0
-                )
+            if local_factors is not None and len(local_factors) == count:
+                any_factors = True
+                factor_parts.append(np.asarray(local_factors, dtype=np.float64))
+            else:
+                factor_parts.append(np.ones(count, dtype=np.float64))
 
-        unique_gids = sorted(set(node_gids))
-        if not unique_gids and not _contains(self.node_set_ids(), set_id):
+        # As in epu: last processor wins; missing factors are 1.0.
+        reversed_gids = _concatenate_ids(gid_parts)[::-1]
+        nodes, last = np.unique(reversed_gids, return_index=True)
+        if not len(nodes) and not _contains(self.node_set_ids(), set_id):
             raise ExodusLookupError(f"node_set ID {set_id} not found")
 
-        nodes = np.asarray(unique_gids, dtype=np.int64)
-        dist_facts = (
-            np.asarray([factors_by_gid[gid] for gid in unique_gids], dtype=np.float64)
-            if any_factors
-            else None
-        )
+        dist_facts = np.concatenate(factor_parts)[::-1][last] if any_factors else None
 
         return SetInfo(
             id=set_id,
@@ -1188,13 +1171,9 @@ class ParallelExodusFile:
         32
         """
 
-        # Use an ordered dict to deduplicate (elem_gid, side) pairs while
-        # preserving encounter order and associating distribution factors.
-        # Values are either None (no dist_facts) or a 1-D float64 array
-        # containing the per-node distribution factors for that face
-        # (nodes_per_face values per entry).
-        seen: dict[tuple[int, int], npt.NDArray[np.float64] | None] = {}
-        has_factors = False
+        gid_parts: list[npt.NDArray[np.int64]] = []
+        side_parts: list[npt.NDArray[np.int64]] = []
+        factor_parts: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.int64]] | None] = []
         name = ""
 
         for file_index, file in enumerate(self._files):
@@ -1203,40 +1182,45 @@ class ParallelExodusFile:
 
             side_set = file.side_set(set_id)
             name = name or side_set.name
-            if side_set.elems is None or side_set.sides is None:
+            if side_set.elems is None or side_set.sides is None or not len(side_set.elems):
                 continue
 
-            element_map = self._maps[file_index].element_lid_to_gid
+            gid_parts.append(self._local_set_global_labels(file_index, side_set, Entity.SIDE_SET))
+            side_parts.append(np.asarray(side_set.sides, dtype=np.int64))
+            factors = side_set.dist_facts
+            if factors is None:
+                factor_parts.append(None)
+                continue
+            counts = file._side_factor_counts(side_set)
+            if counts is None:
+                raise ExodusConsistencyError(
+                    f"side_set {set_id} in {file.path}: cannot assign {len(factors)} "
+                    f"distribution factors to {len(side_set.elems)} sides"
+                )
+            factor_parts.append((np.asarray(factors, dtype=np.float64), counts))
 
-            # Determine how many dist_fact values are stored per face entry.
-            n_entries = len(side_set.elems)
-            if side_set.dist_facts is not None and n_entries > 0:
-                nodes_per_face = len(side_set.dist_facts) // n_entries
-            else:
-                nodes_per_face = 1
-
-            for position, local_element_id in enumerate(side_set.elems):
-                gid = int(element_map[int(local_element_id) - 1])
-                side = int(side_set.sides[position])
-                key = (gid, side)
-                if key not in seen:
-                    df_slice: npt.NDArray[np.float64] | None = None
-                    if side_set.dist_facts is not None:
-                        has_factors = True
-                        start = position * nodes_per_face
-                        df_slice = np.asarray(
-                            side_set.dist_facts[start : start + nodes_per_face], dtype=np.float64
-                        )
-                    seen[key] = df_slice
-
-        if not seen:
+        if not gid_parts:
             raise ExodusLookupError(f"side_set ID {set_id} not found")
 
-        elements = np.asarray([k[0] for k in seen], dtype=np.int64)
-        sides = np.asarray([k[1] for k in seen], dtype=np.int64)
-        dist_facts = (
-            np.concatenate([v for v in seen.values() if v is not None]) if has_factors else None
-        )
+        # Keep the first occurrence of each (element, side), in encounter order.
+        elements = np.concatenate(gid_parts)
+        sides = np.concatenate(side_parts)
+        codes = _pair_codes(elements, sides)
+        kept = np.zeros(len(codes), dtype=np.bool_)
+        kept[np.unique(codes, return_index=True)[1]] = True
+
+        kept_factors: list[npt.NDArray[np.float64]] = []
+        start = 0
+        for gids, factors in zip(gid_parts, factor_parts, strict=True):
+            keep = kept[start : start + len(gids)]
+            start += len(gids)
+            if factors is not None and keep.any():
+                values, counts = factors
+                kept_factors.append(values[np.repeat(keep, counts)])
+
+        elements = elements[kept]
+        sides = sides[kept]
+        dist_facts = np.concatenate(kept_factors) if kept_factors else None
 
         return SetInfo(
             id=set_id,
@@ -1371,33 +1355,22 @@ class ParallelExodusFile:
         index = _one_based_index(set_ids, set_id) - 1
         return int(counts[index])
 
-    def _node_values(self, name: str, *, time: TimeSelector) -> npt.NDArray[np.float64]:
+    def _node_values(self, name: str, *, time: TimeSelector | slice) -> npt.NDArray[np.float64]:
         """Fast aggregate nodal variable values without serial name decoding."""
 
         variable_index = self._variable_index(Entity.NODE, name)
-        first_array = self._files[0]._nodal_variable_history(variable_index)
-
-        output: npt.NDArray[np.float64]
-        if time is None:
-            output = np.zeros((first_array.shape[0], self.node_count), dtype=np.float64)
-            selection_index = None
-        else:
-            output = np.zeros(self.node_count, dtype=np.float64)
-            selection_index = self._resolve_time_index(time)
+        step = self._time_key(time)
+        output: npt.NDArray[np.float64] | None = None
 
         for file_index, file in enumerate(self._files):
-            local_values = (
-                first_array if file_index == 0 else file._nodal_variable_history(variable_index)
-            )
-            node_map = self._maps[file_index].node_lid_to_gid
+            local_values = file._nodal_variable_values(variable_index, step)
+            if output is None:
+                # Leading axes are (time_step,) for a history, else empty.
+                output = np.zeros((*local_values.shape[:-1], self.node_count), dtype=np.float64)
+            rows = self._node_rows[file_index]
+            output[..., rows] = local_values[..., : len(rows)]
 
-            for local_index, gid in enumerate(node_map):
-                output_index = self._node_gid_to_index[int(gid)] - 1
-                if selection_index is None:
-                    output[:, output_index] = local_values[:, local_index]
-                else:
-                    output[output_index] = local_values[selection_index, local_index]
-
+        assert output is not None  # there is always at least one file
         return output
 
     def _set_values(
@@ -1413,30 +1386,36 @@ class ParallelExodusFile:
             return np.concatenate(chunks, axis=0 if time is not None else 1)
 
         set_info = self.set(on, set_id)
-        keys = _set_value_keys(set_info, on)
+        entries, extra = _set_value_keys(set_info, on)
 
         output: npt.NDArray[np.float64]
         if time is None:
-            output = np.full((len(self.times()), len(keys)), fill, dtype=np.float64)
+            output = np.full((len(self.times()), len(entries)), fill, dtype=np.float64)
         else:
-            output = np.full(len(keys), fill, dtype=np.float64)
+            output = np.full(len(entries), fill, dtype=np.float64)
 
-        key_to_row = {key: row for row, key in enumerate(keys)}
+        offset = 0
         for file_index, file in enumerate(self._files):
             if not self._file_set_is_active(file, on, set_id):
                 continue
 
             local_set = file.set(on, set_id)
             local_labels = self._local_set_global_labels(file_index, local_set, on)
-            local_keys = _set_value_keys_from_local(local_labels, local_set, on)
+            _, local_extra = _set_value_keys(local_set, on)
             local_values = file.values(name, on=on, set_id=set_id, time=time, fill=fill)
 
-            for local_index, key in enumerate(local_keys):
-                output_index = key_to_row[key]
-                if time is None:
-                    output[:, output_index] = local_values[:, local_index]
-                else:
-                    output[output_index] = local_values[local_index]
+            if on in {Entity.NODE_SET, Entity.SIDE_SET}:
+                # Rows of the deduplicated set holding each local (label, side).
+                count = len(entries)
+                codes = _pair_codes(
+                    np.concatenate([entries, local_labels]), np.concatenate([extra, local_extra])
+                )
+                rows = _positions(codes[count:], codes[:count])
+            else:
+                # Other sets keep every entry, repeats included, in file order.
+                rows = np.arange(offset, offset + len(local_labels))
+                offset += len(local_labels)
+            output[..., rows] = local_values[..., : len(rows)]
 
         return output
 
@@ -1594,10 +1573,7 @@ class ParallelExodusFile:
         self, block_id: int, *, subobject: Entity, zero_based: bool, labels: bool
     ) -> npt.NDArray[np.int64] | None:
         block_gids = self._block_object_gids(Entity.ELEMENT_BLOCK, block_id)
-        block_gid_to_row = {gid: row for row, gid in enumerate(block_gids)}
-
-        local_arrays: list[npt.NDArray[np.int64]] = []
-        local_gids_by_file: list[tuple[int, npt.NDArray[np.int64]]] = []
+        output: npt.NDArray[np.int64] | None = None
 
         for file_index, file in enumerate(self._files):
             if not self._file_block_is_active(file, Entity.ELEMENT_BLOCK, block_id):
@@ -1606,59 +1582,33 @@ class ParallelExodusFile:
             if subobject is Entity.EDGE:
                 local = file.element_edge_connectivity(block_id, zero_based=False)
                 object_map = self._maps[file_index].edge_lid_to_gid
+                object_gids = self._edge_gids
             elif subobject is Entity.FACE:
                 local = file.element_face_connectivity(block_id, zero_based=False)
                 object_map = self._maps[file_index].face_lid_to_gid
+                object_gids = self._face_gids
             else:
                 raise ExodusInvalidEntityError(f"{subobject.value!r} is not supported")
 
             if local is None:
                 continue
+            if output is None:
+                output = np.zeros((len(block_gids), local.shape[1]), dtype=np.int64)
 
-            local_arrays.append(local)
-            local_gids_by_file.append(
-                (
-                    file_index,
-                    self._block_object_gids_for_file(file_index, Entity.ELEMENT_BLOCK, block_id),
-                )
-            )
+            rows = self._block_rows(file_index, Entity.ELEMENT_BLOCK, block_id)
+            if not len(rows):
+                continue
+            object_ids = object_map[local[: len(rows)] - 1]
+            output[rows] = object_ids if labels else np.searchsorted(object_gids, object_ids) + 1
 
-        if not local_arrays:
+        if output is None:
             return None
-
-        width = local_arrays[0].shape[1]
-        output = np.zeros((len(block_gids), width), dtype=np.int64)
-
-        for local, (file_index, element_gids) in zip(local_arrays, local_gids_by_file, strict=True):
-            if subobject is Entity.EDGE:
-                object_map = self._maps[file_index].edge_lid_to_gid
-                contiguous = self._edge_gid_to_index
-            else:
-                object_map = self._maps[file_index].face_lid_to_gid
-                contiguous = self._face_gid_to_index
-
-            for local_row, element_gid in enumerate(element_gids):
-                output_row = block_gid_to_row[int(element_gid)]
-                local_object_ids = local[local_row]
-
-                if labels:
-                    output[output_row] = [
-                        int(object_map[int(local_id) - 1]) for local_id in local_object_ids
-                    ]
-                else:
-                    output[output_row] = [
-                        contiguous[int(object_map[int(local_id) - 1])]
-                        for local_id in local_object_ids
-                    ]
-
         return output - 1 if zero_based and not labels else output
 
     def _object_set(self, on: Entity, set_id: int) -> SetInfo:
-        all_labels: list[int] = []
-        all_extras: list[int] = []
-        all_factors: list[float] = []
-        has_extras = False
-        has_factors = False
+        labels: list[npt.NDArray[np.int64]] = []
+        extras: list[npt.NDArray[np.int64]] = []
+        factors: list[npt.NDArray[np.float64]] = []
         name = ""
 
         for file_index, file in enumerate(self._files):
@@ -1668,26 +1618,25 @@ class ParallelExodusFile:
             local_set = file.set(on, set_id)
             name = name or local_set.name
             local_labels = self._local_set_global_labels(file_index, local_set, on)
+            if not len(local_labels):
+                continue
 
-            for position, label in enumerate(local_labels):
-                all_labels.append(int(label))
+            labels.append(local_labels)
+            positions = np.arange(len(local_labels))
+            if local_set.extra_entries is not None:
+                extras.append(np.asarray(local_set.extra_entries, dtype=np.int64)[positions])
+            if local_set.dist_facts is not None:
+                factors.append(np.asarray(local_set.dist_facts, dtype=np.float64)[positions])
 
-                if local_set.extra_entries is not None:
-                    has_extras = True
-                    all_extras.append(int(np.asarray(local_set.extra_entries)[position]))
-                if local_set.dist_facts is not None:
-                    has_factors = True
-                    all_factors.append(float(local_set.dist_facts[position]))
-
-        if not all_labels:
+        if not labels:
             raise ExodusLookupError(f"{on.value} ID {set_id} not found")
 
         # Do NOT deduplicate: element/edge/face sets may legitimately contain
         # duplicate entries (the same object referenced multiple times).  The
         # raw Exodus API (ex_get_set) returns entries without deduplication.
-        entries = np.asarray(all_labels, dtype=np.int64)
-        extra = np.asarray(all_extras, dtype=np.int64) if has_extras else None
-        dist = np.asarray(all_factors, dtype=np.float64) if has_factors else None
+        entries = np.concatenate(labels)
+        extra = np.concatenate(extras) if extras else None
+        dist = np.concatenate(factors) if factors else None
 
         return SetInfo(
             id=set_id,
@@ -1745,9 +1694,7 @@ class ParallelExodusFile:
         else:
             raise ExodusInvalidEntityError(f"{on.value!r} is not a set entity")
 
-        return np.asarray(
-            [object_map[int(local_id) - 1] for local_id in local_entries], dtype=np.int64
-        )
+        return object_map[local_entries - 1]
 
     def set(self, on: Entity | str, set_id: int) -> SetInfo:
         """Return the aggregated set for the given entity type and ID.
@@ -2027,9 +1974,11 @@ class ParallelExodusFile:
 
         return mapping
 
-    def _resolve_time_index(self, time: TimeSelector) -> int:
-        from exodusii.core.time import resolve_time
+    def _time_key(self, time: TimeSelector | slice) -> int | slice | None:
+        """Resolve a selector to a step index; ``None`` and slices pass through."""
 
+        if time is None or isinstance(time, slice):
+            return time
         return resolve_time(self.times(), time).index
 
     def _element_values(
@@ -2207,7 +2156,6 @@ class ParallelExodusFile:
 
         location = entity(on)
         block_gids = self._block_object_gids_or_empty(location, block_id)
-        row_of = {gid: row for row, gid in enumerate(block_gids)}
         output: npt.NDArray[np.float64] | None = None
 
         for file_index, file in enumerate(self._files):
@@ -2219,9 +2167,8 @@ class ParallelExodusFile:
             local = np.asarray(local, dtype=np.float64)
             if output is None:
                 output = np.zeros((len(block_gids), local.shape[1]), dtype=np.float64)
-            local_gids = self._block_object_gids_for_file(file_index, location, block_id)
-            for local_row, gid in enumerate(local_gids):
-                output[row_of[int(gid)]] = local[local_row]
+            rows = self._block_rows(file_index, location, block_id)
+            output[rows] = local[: len(rows)]
         return output
 
     def attribute_names(self, on: Entity | str, block_id: int) -> tuple[str, ...]:
@@ -2245,13 +2192,12 @@ class ParallelExodusFile:
         )
 
     def _write_sets(self, writer: ExodusWriter) -> None:
-        nodes_position = self._node_gid_to_index
-        elements_position = self._joined_position_map(Entity.ELEMENT)
+        element_order = self.joined_object_order(Entity.ELEMENT)
 
         for set_id in self.node_set_ids():
             node_set = self.node_set(int(set_id))
             nodes = (
-                _labels_to_contiguous(node_set.nodes, nodes_position)
+                _positions(node_set.nodes, self._node_gids) + 1
                 if node_set.nodes is not None
                 else np.asarray([], dtype=np.int64)
             )
@@ -2267,7 +2213,7 @@ class ParallelExodusFile:
         for set_id in self.side_set_ids():
             side_set = self.side_set(int(set_id))
             elements = (
-                _labels_to_contiguous(side_set.elems, elements_position)
+                _positions(side_set.elems, element_order) + 1
                 if side_set.elems is not None
                 else np.asarray([], dtype=np.int64)
             )
@@ -2281,15 +2227,15 @@ class ParallelExodusFile:
                 name=side_set.name,
             )
 
-        for on, positions in (
-            (Entity.EDGE_SET, self._joined_position_map(Entity.EDGE) if self.edge_count else {}),
-            (Entity.FACE_SET, self._joined_position_map(Entity.FACE) if self.face_count else {}),
-            (Entity.ELEMENT_SET, elements_position),
+        for on, objects in (
+            (Entity.EDGE_SET, Entity.EDGE),
+            (Entity.FACE_SET, Entity.FACE),
+            (Entity.ELEMENT_SET, Entity.ELEMENT),
         ):
             for set_id in self.set_ids(on):
                 object_set = self.set(on, int(set_id))
                 entries = (
-                    _labels_to_contiguous(object_set.entries, positions)
+                    _positions(object_set.entries, self.joined_object_order(objects)) + 1
                     if object_set.entries is not None
                     else np.asarray([], dtype=np.int64)
                 )
@@ -2411,7 +2357,8 @@ class ParallelExodusFile:
         """Write all variable histories in bulk.
 
         This avoids repeated per-time-step parallel aggregation, which is very
-        slow for large decomposed legacy fixtures.
+        slow for large decomposed legacy fixtures.  Node and block variables
+        are moved in ranges of time steps to bound memory use.
         """
 
         if global_names:
@@ -2422,10 +2369,10 @@ class ParallelExodusFile:
 
         for name in node_names:
             variable_index = writer._name_index(variable_spec(Entity.NODE).names_variable, name)
-            writer.backend.write_variable(
-                variable_value_name(Entity.NODE, variable_index),
-                self.values(name, on=Entity.NODE, time=None),
-            )
+            target = variable_value_name(Entity.NODE, variable_index)
+            for steps in self._step_ranges(self.node_count):
+                values = self._node_values(name, time=steps)
+                writer.backend.write_slice(target, steps, values)
 
         self._write_block_variable_histories(
             writer, Entity.ELEMENT, element_names, self.element_block_ids()
@@ -2449,6 +2396,14 @@ class ParallelExodusFile:
             writer, Entity.ELEMENT_SET, element_set_names, self.element_set_ids()
         )
 
+    def _step_ranges(self, count: int) -> Iterator[slice]:
+        """Split the time steps so ``count`` doubles per step fit the join buffer."""
+
+        total = len(self.times())
+        length = max(1, _JOIN_BUFFER_BYTES // (8 * max(count, 1)))
+        for start in range(0, total, length):
+            yield slice(start, min(start + length, total))
+
     def _write_block_variable_histories(
         self, writer: ExodusWriter, on: Entity, names: tuple[str, ...], block_ids: npt.ArrayLike
     ) -> None:
@@ -2469,9 +2424,10 @@ class ParallelExodusFile:
                 target = variable_value_name(on, variable_index, location_index)
                 if not writer.backend.has_variable(target):
                     continue  # truth table 0 or NULL block
-                writer.backend.write_variable(
-                    target, self.values(name, on=on, block_id=block_id_int, time=None)
-                )
+                count = len(self._block_object_gids(spec.location_entity, block_id_int))
+                for steps in self._step_ranges(count):
+                    values = self._block_object_values(name, on=on, block=block_id_int, time=steps)
+                    writer.backend.write_slice(target, steps, values)
 
     def _write_set_variable_histories(
         self, writer: ExodusWriter, on: Entity, names: tuple[str, ...], set_ids: npt.ArrayLike
@@ -2576,7 +2532,7 @@ class ParallelExodusFile:
         return maps
 
     def _block_object_values(
-        self, name: str, *, on: Entity, block: int, time: TimeSelector, fill: float = np.nan
+        self, name: str, *, on: Entity, block: int, time: TimeSelector | slice, fill: float = np.nan
     ) -> npt.NDArray[np.float64]:
         """Fast aggregate element/edge/face block variable values.
 
@@ -2586,35 +2542,10 @@ class ParallelExodusFile:
         """
 
         block_location = _variable_block_location(on)
-        block_gids = self._block_object_gids(block_location, block)
-        block_gid_to_row = {gid: row for row, gid in enumerate(block_gids)}
+        count = len(self._block_object_gids(block_location, block))
         variable_index = self._variable_index(on, name)
-
-        first_array: npt.NDArray[np.float64] | None = None
-
-        for file in self._files:
-            if not self._file_block_is_active(file, block_location, block):
-                continue
-
-            local_block_index = file._block_index(block_location, block)
-            variable_name = variable_value_name(on, variable_index, local_block_index)
-            local_values = file.variable(variable_name, default=None)
-            if local_values is not None:
-                first_array = np.asarray(local_values, dtype=np.float64)
-                break
-
-        if first_array is None:
-            if time is None:
-                return np.full((len(self.times()), len(block_gids)), fill, dtype=np.float64)
-            return np.full(len(block_gids), fill, dtype=np.float64)
-
-        output: npt.NDArray[np.float64]
-        if time is None:
-            output = np.full((first_array.shape[0], len(block_gids)), fill, dtype=np.float64)
-            selection_index = None
-        else:
-            output = np.full(len(block_gids), fill, dtype=np.float64)
-            selection_index = self._resolve_time_index(time)
+        output: npt.NDArray[np.float64] | None = None
+        step: int | slice | None = None
 
         for file_index, file in enumerate(self._files):
             if not self._file_block_is_active(file, block_location, block):
@@ -2622,25 +2553,43 @@ class ParallelExodusFile:
 
             local_block_index = file._block_index(block_location, block)
             variable_name = variable_value_name(on, variable_index, local_block_index)
-            local_values = file.variable(variable_name, default=None)
-            if local_values is None:
+            if not file.backend.has_variable(variable_name):
                 continue
 
-            local_array = np.asarray(local_values, dtype=np.float64)
-            local_gids = self._block_object_gids_for_file(file_index, block_location, block)
+            if output is None:
+                step = self._time_key(time)
+            local_values = np.asarray(file._read_history(variable_name, step), dtype=np.float64)
+            if output is None:
+                # Leading axes are (time_step,) for a history, else empty.
+                output = np.full((*local_values.shape[:-1], count), fill, dtype=np.float64)
 
-            for local_index, gid in enumerate(local_gids):
-                output_index = block_gid_to_row[int(gid)]
-                if selection_index is None:
-                    output[:, output_index] = local_array[:, local_index]
-                else:
-                    output[output_index] = local_array[selection_index, local_index]
+            rows = self._block_rows(file_index, block_location, block)
+            output[..., rows] = local_values[..., : len(rows)]
 
-        return output
+        if output is not None:
+            return output
+        if time is None:
+            return np.full((len(self.times()), count), fill, dtype=np.float64)
+        if isinstance(time, slice):
+            return np.full((len(self.times()[time]), count), fill, dtype=np.float64)
+        return np.full(count, fill, dtype=np.float64)
 
-    def _block_object_gids(self, location: Entity, block_id: int) -> list[int]:
+    def _block_rows(self, file_index: int, location: Entity, block_id: int) -> npt.NDArray[np.intp]:
+        """Return the aggregate block row of each of one file's block objects."""
+
+        key = (file_index, location, block_id)
+        rows = self._block_rows_cache.get(key)
+        if rows is None:
+            rows = np.searchsorted(
+                self._block_object_gids_or_empty(location, block_id),
+                self._block_object_gids_for_file(file_index, location, block_id),
+            )
+            self._block_rows_cache[key] = rows
+        return rows
+
+    def _block_object_gids(self, location: Entity, block_id: int) -> npt.NDArray[np.int64]:
         gids = self._block_object_gids_or_empty(location, block_id)
-        if not gids and not _contains(self.block_ids(location), block_id):
+        if not len(gids) and not _contains(self.block_ids(location), block_id):
             raise ExodusLookupError(f"{location.value} ID {block_id} not found")
         return gids
 
@@ -2673,51 +2622,49 @@ class ParallelExodusFile:
         if cached is not None:
             return cached
 
-        order: list[int] = []
-        for block_id in self.block_ids(block_location):
-            order.extend(self._block_object_gids_or_empty(block_location, int(block_id)))
+        order = _concatenate_ids(
+            [
+                self._block_object_gids_or_empty(block_location, int(block_id))
+                for block_id in self.block_ids(block_location)
+            ]
+        )
         # Objects outside every block (malformed files) go last.
         all_gids = {
-            Entity.ELEMENT_BLOCK: self._element_gid_to_index,
-            Entity.EDGE_BLOCK: self._edge_gid_to_index,
-            Entity.FACE_BLOCK: self._face_gid_to_index,
+            Entity.ELEMENT_BLOCK: self._element_gids,
+            Entity.EDGE_BLOCK: self._edge_gids,
+            Entity.FACE_BLOCK: self._face_gids,
         }[block_location]
         if len(order) != len(all_gids):
-            seen = set(order)
-            order.extend(gid for gid in sorted(all_gids) if gid not in seen)
-        result = np.asarray(order, dtype=np.int64)
-        cache[block_location] = result
-        return result
+            order = np.concatenate([order, np.setdiff1d(all_gids, order)])
+        cache[block_location] = order
+        return order
 
-    def _joined_position_map(self, location: Entity) -> dict[int, int]:
-        """Return ``{global_id: 1-based position in the joined file}``."""
+    def _block_object_gids_or_empty(self, location: Entity, block_id: int) -> npt.NDArray[np.int64]:
+        """Return the sorted unique global IDs of a block's objects."""
 
-        cache = self.__dict__.setdefault("_joined_position_cache", {})
-        cached = cache.get(location)
-        if cached is None:
-            cached = {
-                int(gid): position
-                for position, gid in enumerate(self.joined_object_order(location), start=1)
-            }
-            cache[location] = cached
-        return cached
+        cached = self._block_gids_cache.get((location, block_id))
+        if cached is not None:
+            return cached
 
-    def _block_object_gids_or_empty(self, location: Entity, block_id: int) -> list[int]:
-        gids: list[int] = []
-        for file_index, file in enumerate(self._files):
-            if self._file_block_is_active(file, location, block_id):
-                gids.extend(
-                    self._block_object_gids_for_file(file_index, location, block_id).tolist()
-                )
+        gids = _unique_ids(
+            [
+                self._block_object_gids_for_file(file_index, location, block_id)
+                for file_index, file in enumerate(self._files)
+                if self._file_block_is_active(file, location, block_id)
+            ]
+        )
+        if not len(gids):
+            gids = _unique_ids(
+                [
+                    self._block_object_gids_for_file(file_index, location, block_id)
+                    for file_index, file in enumerate(self._files)
+                    if _contains(file.block_ids(location), block_id)
+                ]
+            )
 
-        if not gids:
-            for file_index, file in enumerate(self._files):
-                if _contains(file.block_ids(location), block_id):
-                    gids.extend(
-                        self._block_object_gids_for_file(file_index, location, block_id).tolist()
-                    )
-
-        return sorted(set(gids))
+        gids.setflags(write=False)
+        self._block_gids_cache[location, block_id] = gids
+        return gids
 
     def _block_object_gids_for_file(
         self, file_index: int, location: Entity, block_id: int, *, require_active: bool = False
@@ -2772,7 +2719,7 @@ class ParallelExodusFile:
 
         return np.asarray([], dtype=np.int64)
 
-    def _block_element_gids(self, block_id: int) -> list[int]:
+    def _block_element_gids(self, block_id: int) -> npt.NDArray[np.int64]:
         return self._block_object_gids(Entity.ELEMENT_BLOCK, block_id)
 
     def _block_element_gids_for_file(self, file_index: int, block_id: int) -> npt.NDArray[np.int64]:
@@ -2813,16 +2760,16 @@ class ParallelExodusFile:
 
     def _validate_global_metadata(self) -> None:
         expected_nodes = self._global_dimension(DimensionName.NUM_NODES_GLOBAL.value)
-        if expected_nodes is not None and expected_nodes != len(self._node_gid_to_index):
+        if expected_nodes is not None and expected_nodes != len(self._node_gids):
             raise ExodusConsistencyError(
-                f"computed global node count {len(self._node_gid_to_index)} "
+                f"computed global node count {len(self._node_gids)} "
                 f"does not match {DimensionName.NUM_NODES_GLOBAL.value}={expected_nodes}"
             )
 
         expected_elements = self._global_dimension(DimensionName.NUM_ELEMENTS_GLOBAL.value)
-        if expected_elements is not None and expected_elements != len(self._element_gid_to_index):
+        if expected_elements is not None and expected_elements != len(self._element_gids):
             raise ExodusConsistencyError(
-                f"computed global element count {len(self._element_gid_to_index)} "
+                f"computed global element count {len(self._element_gids)} "
                 f"does not match {DimensionName.NUM_ELEMENTS_GLOBAL.value}={expected_elements}"
             )
 
@@ -2945,7 +2892,42 @@ def _contains(values: npt.ArrayLike, value: int) -> bool:
 
 
 def _unique_sorted(values: npt.ArrayLike) -> npt.NDArray[np.int64]:
-    return np.asarray(sorted(set(np.asarray(values, dtype=np.int64).tolist())), dtype=np.int64)
+    return np.unique(np.asarray(values, dtype=np.int64))
+
+
+def _concatenate_ids(parts: list[npt.NDArray[np.int64]]) -> npt.NDArray[np.int64]:
+    return np.concatenate(parts) if parts else np.asarray([], dtype=np.int64)
+
+
+def _unique_ids(parts: list[npt.NDArray[np.int64]]) -> npt.NDArray[np.int64]:
+    return np.unique(_concatenate_ids(parts))
+
+
+def _positions(labels: npt.ArrayLike, order: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
+    """Return the 0-based position in *order* of each label (last one if repeated)."""
+
+    wanted = np.asarray(labels, dtype=np.int64).reshape(-1)
+    if not len(wanted):
+        return wanted
+    by_label = np.argsort(order, kind="stable")
+    found = np.searchsorted(order, wanted, side="right", sorter=by_label) - 1
+    positions = by_label[found] if len(order) else found
+    missing = found < 0
+    if len(order):
+        missing |= order[positions] != wanted
+    if missing.any():
+        raise KeyError(int(wanted[missing][0]))
+    return np.asarray(positions, dtype=np.int64)
+
+
+def _pair_codes(
+    first: npt.NDArray[np.int64], second: npt.NDArray[np.int64]
+) -> npt.NDArray[np.int64]:
+    """Return integers that are equal exactly where the ``(first, second)`` pairs are."""
+
+    _, major = np.unique(first, return_inverse=True)
+    minors, minor = np.unique(second, return_inverse=True)
+    return np.asarray(major * len(minors) + minor, dtype=np.int64)
 
 
 def _plausible_global_ids(global_ids: npt.ArrayLike, local_ids: npt.ArrayLike) -> bool:
@@ -2971,31 +2953,11 @@ def _rank_sort_key(path: object) -> tuple[str, int, str]:
     return (text, -1, text)
 
 
-def _contiguous_gid_map(values: npt.ArrayLike) -> dict[int, int]:
-    gids = sorted(set(np.asarray(values, dtype=np.int64).tolist()))
-    return {int(gid): index for index, gid in enumerate(gids, start=1)}
-
-
-def _labels_to_contiguous(
-    labels: npt.ArrayLike, label_to_index: dict[int, int]
-) -> npt.NDArray[np.int64]:
-    return np.asarray(
-        [label_to_index[int(label)] for label in np.asarray(labels).reshape(-1)], dtype=np.int64
-    )
-
-
 def _one_based_index(values: npt.ArrayLike, value: int) -> int:
     matches = np.nonzero(np.asarray(values) == value)[0]
     if not len(matches):
         raise ExodusLookupError(f"ID {value} not found")
     return int(matches[0]) + 1
-
-
-def _contiguous_gid_map_or_empty(values: list[npt.NDArray[np.int64]]) -> dict[int, int]:
-    nonempty = [value for value in values if len(value)]
-    if not nonempty:
-        return {}
-    return _contiguous_gid_map(np.concatenate(nonempty))
 
 
 def _variable_block_location(location: Entity) -> Entity:
@@ -3014,27 +2976,16 @@ def _set_primary_labels(set_info: SetInfo, on: Entity) -> npt.NDArray[np.int64]:
     return np.asarray(set_info.entries, dtype=np.int64)
 
 
-def _set_value_keys(set_info: SetInfo, on: Entity) -> list[tuple[int, ...]]:
+def _set_value_keys(
+    set_info: SetInfo, on: Entity
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Return the ``(entry, side)`` arrays identifying set values; sides are 0 if unused."""
+
     if set_info.entries is None:
-        return []
+        empty = np.asarray([], dtype=np.int64)
+        return empty, empty
 
     entries = np.asarray(set_info.entries, dtype=np.int64)
-
     if on is Entity.SIDE_SET and set_info.extra_entries is not None:
-        extra = np.asarray(set_info.extra_entries, dtype=np.int64)
-        return [(int(entry), int(side)) for entry, side in zip(entries, extra, strict=True)]
-
-    return [(int(entry),) for entry in entries]
-
-
-def _set_value_keys_from_local(
-    labels: npt.NDArray[np.int64], local_set: SetInfo, on: Entity
-) -> list[tuple[int, ...]]:
-    if on is Entity.SIDE_SET and local_set.extra_entries is not None:
-        extra = np.asarray(local_set.extra_entries, dtype=np.int64)
-        return [(int(label), int(side)) for label, side in zip(labels, extra, strict=True)]
-
-    return [(int(label),) for label in labels]
-
-
-__all__ = ["ParallelExodusFile"]
+        return entries, np.asarray(set_info.extra_entries, dtype=np.int64)
+    return entries, np.zeros_like(entries)

@@ -41,6 +41,7 @@ from exodusii.core.time import resolve_time
 from exodusii.io.backend import FileMode
 from exodusii.io.backend import NetCDFBackend
 from exodusii.io.netcdf4_backend import NetCDF4Backend
+from exodusii.mesh.elements import side_node_count
 
 
 class ExodusFile:
@@ -568,6 +569,43 @@ class ExodusFile:
             extra_entries=extra_entries,
             distribution_values=dist_array,
         )
+
+    def _side_factor_counts(self, side_set: SetInfo) -> npt.NDArray[np.int64] | None:
+        """Return how many distribution factors each side of a side set owns.
+
+        A side owns one factor per node, so sides of mixed shape (wedges,
+        pyramids, shells, several element types) own different numbers.
+        Returns ``None`` if the stored factors cannot be assigned to sides.
+        """
+
+        factors = side_set.dist_facts
+        if side_set.elems is None or side_set.sides is None or factors is None:
+            return None
+        elements = np.asarray(side_set.elems, dtype=np.int64) - 1
+        sides = np.asarray(side_set.sides, dtype=np.int64)
+        count = len(elements)
+
+        counts = np.zeros(count, dtype=np.int64)
+        start = 0
+        spec = block_spec(Entity.ELEMENT_BLOCK)
+        for index, block_id in enumerate(self.element_block_ids(), start=1):
+            stop = start + self.dimension_size(spec.object_count_dimension(index), default=0)
+            rows = np.nonzero((elements >= start) & (elements < stop))[0]
+            start = stop
+            if not len(rows):
+                continue
+            block = self.element_block(int(block_id))
+            for side in np.unique(sides[rows]):
+                nodes = side_node_count(
+                    block.element_type, block.nodes_per_entity, int(side), dimension=self.dimension
+                )
+                counts[rows[sides[rows] == side]] = nodes or 0
+
+        if np.all(counts > 0) and int(counts.sum()) == len(factors):
+            return counts
+        if count and len(factors) % count == 0:
+            return np.full(count, len(factors) // count, dtype=np.int64)
+        return None
 
     def init_params(self) -> InitParams:
         """Return top-level initialization parameters for the database.
@@ -2405,7 +2443,7 @@ class ExodusFile:
 
         block_index = self._block_index(spec.location_entity, block_id)
         variable_name = variable_value_name(on, variable_index, block_index)
-        values = self._backend.variable(variable_name, default=None)
+        values = self._read_history(variable_name, time)
 
         if values is None:
             count = self.block(spec.location_entity, block_id).count
@@ -2413,12 +2451,7 @@ class ExodusFile:
                 return np.full((len(self.times()), count), fill, dtype=np.float64)
             return np.full(count, fill, dtype=np.float64)
 
-        array = np.asarray(values, dtype=np.float64)
-        if time is None:
-            return array
-
-        selection = resolve_time(self.times(), time)
-        return np.asarray(array[selection.index], dtype=np.float64)
+        return np.asarray(values, dtype=np.float64)
 
     def _set_values(
         self,
@@ -2447,20 +2480,15 @@ class ExodusFile:
 
         index = self._set_index(spec.location_entity, set_id)
         variable_name = variable_value_name(on, variable_index, index)
-        values = self._backend.variable(variable_name, default=None)
+        values = self._read_history(variable_name, time)
 
-        set_info = self.set(spec.location_entity, set_id)
         if values is None:
+            set_info = self.set(spec.location_entity, set_id)
             if time is None:
                 return np.full((len(self.times()), set_info.count), fill, dtype=np.float64)
             return np.full(set_info.count, fill, dtype=np.float64)
 
-        array = np.asarray(values, dtype=np.float64)
-        if time is None:
-            return array
-
-        selection = resolve_time(self.times(), time)
-        return np.asarray(array[selection.index], dtype=np.float64)
+        return np.asarray(values, dtype=np.float64)
 
     def _block_index(self, on: Entity | str, block_id: int) -> int:
         spec = block_spec(on)
@@ -2495,37 +2523,50 @@ class ExodusFile:
         selection = resolve_time(self.times(), time)
         return np.asarray(values[selection.index], dtype=np.float64)
 
-    def _nodal_variable_history(self, variable_index: int) -> npt.NDArray[np.float64]:
-        """Return the ``(time_step, num_nodes)`` history of a nodal variable.
+    def _read_history(self, name: str, time: TimeSelector | slice) -> Any:
+        """Read a ``(time_step, ...)`` variable: all steps, a range, or one step.
+
+        Returns ``None`` if the variable is not stored.
+        """
+
+        if time is None:
+            return self._backend.variable(name, default=None)
+        if not self._backend.has_variable(name):
+            return None
+        return self._backend.read_slice(name, self._time_key(time))
+
+    def _time_key(self, time: TimeSelector | slice) -> int | slice:
+        if time is None:
+            return slice(None)
+        if isinstance(time, slice):
+            return time
+        return resolve_time(self.times(), time).index
+
+    def _nodal_variable_values(
+        self, variable_index: int, time: TimeSelector | slice = None
+    ) -> npt.NDArray[np.float64]:
+        """Return nodal values, ``(num_nodes,)`` or ``(time_step, num_nodes)``.
 
         Reads ``vals_nod_var%d`` or, in old ``file_size = 0`` files, the
         combined ``vals_nod_var(time_step, num_nod_var, num_nodes)``.
         """
 
-        values = self._backend.variable(ExodusNames.node_variable(variable_index), default=None)
+        name = ExodusNames.node_variable(variable_index)
+        values = self._read_history(name, time)
         if values is None:
-            combined = self._backend.variable(
-                VariableName.NODE_VARIABLE_VALUES_COMBINED.value, default=None
-            )
-            if combined is None:
+            combined = VariableName.NODE_VARIABLE_VALUES_COMBINED.value
+            if not self._backend.has_variable(combined):
                 raise ExodusLookupError(
                     f"nodal variable {variable_index} has no stored values "
-                    f"({ExodusNames.node_variable(variable_index)!r} or "
-                    f"{VariableName.NODE_VARIABLE_VALUES_COMBINED.value!r})"
+                    f"({name!r} or {combined!r})"
                 )
-            combined_array = np.asarray(combined, dtype=np.float64)
-            return combined_array[:, variable_index - 1, :]
+            key = (self._time_key(time), variable_index - 1, slice(None))
+            values = self._backend.read_slice(combined, key)
         return np.asarray(values, dtype=np.float64)
 
     def _node_values(self, name: str, *, time: TimeSelector = None) -> npt.NDArray[np.float64]:
         variable_index = self._variable_index(Entity.NODE, name)
-        values = self._nodal_variable_history(variable_index)
-
-        if time is None:
-            return values
-
-        selection = resolve_time(self.times(), time)
-        return np.asarray(values[selection.index], dtype=np.float64)
+        return self._nodal_variable_values(variable_index, time)
 
     def _element_values(
         self, name: str, *, time: TimeSelector = None, block: int | None = None

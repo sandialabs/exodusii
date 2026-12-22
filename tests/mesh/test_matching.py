@@ -4,6 +4,7 @@
 
 """Unit tests for :mod:`exodusii.mesh.matching`."""
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,7 @@ import pytest
 
 from exodusii.mesh.matching import MeshMap
 from exodusii.mesh.matching import MeshMatchError
+from exodusii.mesh.matching import _match_local_nodes
 from exodusii.mesh.matching import _match_points_sorted
 from exodusii.mesh.matching import build_mesh_map
 
@@ -284,3 +286,38 @@ def test_build_mesh_map_two_element_block(tmp_path: Path) -> None:
     np.testing.assert_allclose(coords1, coords2[mm.node_map_inv], atol=1e-12)
     assert mm.unmatched_nodes == 0
     assert mm.unmatched_elems == 0
+
+
+@pytest.mark.parametrize("dimension", [1, 2, 3])
+@pytest.mark.parametrize("tol", [1e-9, 1e-2, 0.3])
+def test_match_points_sorted_agrees_with_brute_force(dimension: int, tol: float):
+    rng = np.random.default_rng(7)
+    pts2 = rng.random((80, dimension)) * 3.0 - 1.0
+    pts1 = pts2[rng.integers(0, 80, 60)] + rng.uniform(-1.2, 1.2, (60, dimension)) * tol
+    expected = []
+    for p in pts1:
+        dist_sq = np.sum((pts2 - p) ** 2, axis=1)
+        dist_sq[np.any(np.abs(pts2 - p) > tol, axis=1)] = np.inf
+        expected.append(int(np.argmin(dist_sq)) if np.isfinite(dist_sq).any() else -1)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = _match_points_sorted(pts1, pts2, tol)
+
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_match_points_sorted_ignores_non_finite_points():
+    pts1 = np.array([[np.nan, 0.0], [1.0, 0.0]])
+    pts2 = np.array([[np.inf, 0.0], [1.0, 0.0]])
+    np.testing.assert_array_equal(_match_points_sorted(pts1, pts2, 1e-6), [-1, 1])
+
+
+def test_match_local_nodes_retries_a_node_in_later_elements():
+    # File-2 node 1 is not in the first paired element but is in the second.
+    coords = np.array([[0.0], [1.0], [2.0]])
+    node_map = np.full(3, -1, dtype=np.int64)
+    _match_local_nodes(
+        np.array([[0, 2], [1, 2]]), np.array([[0, 1], [1, 2]]), coords, coords, node_map, 1e-9
+    )
+    np.testing.assert_array_equal(node_map, [0, 1, 2])

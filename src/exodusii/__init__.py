@@ -62,7 +62,7 @@ Compare two databases::
 
 Notes
 -----
-Requires Python >= 3.13 and the ``netCDF4`` package.
+Requires Python >= 3.11 and the ``netCDF4`` package.
 
 Exodus II is a finite-element data model developed at Sandia National
 Laboratories.  For the binary format specification see the SEACAS project
