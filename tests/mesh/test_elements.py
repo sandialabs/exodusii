@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 
@@ -319,9 +321,9 @@ def test_invalid_coordinate_dimension() -> None:
     ("element_type", "coord_factory"), [(Quad4, _unit_square_quad), (Hex8, _unit_cube_hex)]
 )
 def test_structured_subdivision_rejects_nonpositive_intervals(
-    element_type: type[Quad4] | type[Hex8], coord_factory: object
+    element_type: type[Quad4] | type[Hex8], coord_factory: Callable[[], np.ndarray]
 ) -> None:
-    element = element_type(coord_factory())  # type: ignore[operator]  # ty: ignore[call-non-callable]
+    element = element_type(coord_factory())
 
     with pytest.raises(ValueError, match="intervals must be positive"):
         element.subdiv(0)
@@ -331,9 +333,9 @@ def test_structured_subdivision_rejects_nonpositive_intervals(
     ("element_type", "coord_factory"), [(Quad4, _unit_square_quad), (Hex8, _unit_cube_hex)]
 )
 def test_structured_subdivision_rejects_noninteger_intervals(
-    element_type: type[Quad4] | type[Hex8], coord_factory: object
+    element_type: type[Quad4] | type[Hex8], coord_factory: Callable[[], np.ndarray]
 ) -> None:
-    element = element_type(coord_factory())  # type: ignore[operator]  # ty: ignore[call-non-callable]
+    element = element_type(coord_factory())
 
     with pytest.raises(TypeError, match="intervals must be an int"):
         element.subdiv(1.5)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]

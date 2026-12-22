@@ -144,7 +144,9 @@ def test_encode_fixed_width_iterable_of_strings() -> None:
     encoded = encode_fixed_width(["abc", "def"], width=5)
 
     assert encoded.shape == (2, 5)
-    assert stringify(encoded).tolist() == ["abc", "def"]  # ty: ignore[unresolved-attribute]
+    decoded = stringify(encoded)
+    assert isinstance(decoded, np.ndarray)
+    assert decoded.tolist() == ["abc", "def"]
 
 
 def test_encode_fixed_width_truncates() -> None:

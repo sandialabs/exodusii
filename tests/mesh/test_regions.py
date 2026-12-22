@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 
@@ -154,9 +156,9 @@ def test_region_sphere() -> None:
         lambda: cylinder([0.0, 0.0], [1.0, 0.0], -1.0),
     ],
 )
-def test_regions_reject_negative_sizes(factory: object) -> None:
+def test_regions_reject_negative_sizes(factory: Callable[[], object]) -> None:
     with pytest.raises(ValueError, match="must be nonnegative"):
-        factory()  # ty: ignore[call-non-callable]
+        factory()
 
 
 def test_region_rejects_bad_point_dimension() -> None:

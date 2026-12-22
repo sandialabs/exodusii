@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 
+from collections.abc import Callable
+
 import pytest
 
 from exodusii.core.entities import Entity
@@ -234,9 +236,9 @@ def test_result_variable_generated_names() -> None:
         lambda: ExodusNames.element_variable(1, 0),
     ],
 )
-def test_generated_names_require_positive_one_based_indices(call: object) -> None:
+def test_generated_names_require_positive_one_based_indices(call: Callable[[], object]) -> None:
     with pytest.raises(ValueError, match="1-based and positive"):
-        call()  # ty: ignore[call-non-callable]
+        call()
 
 
 def test_generated_names_require_int_indices() -> None:
