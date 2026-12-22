@@ -11,6 +11,14 @@ and uses semantic versioning once versioned releases are established.
 
 ## Unreleased
 
+### Performance
+
+- Coordinate-based mesh matching no longer scans a plane of points per query.
+- Reading one time step no longer loads the variable's full history.
+- `ParallelExodusFile` aggregates with array indexing instead of per-entity
+  loops, and joins write histories in bounded ranges of time steps.
+- Vectorized polygon regions, nodal volumes, and quad, tri and tet volumes.
+
 ### Added
 
 - Added modern API:

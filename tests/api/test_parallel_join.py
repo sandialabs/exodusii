@@ -24,6 +24,7 @@ import netCDF4
 import numpy as np
 import pytest
 
+from exodusii.api import parallel
 from exodusii.api.file import ExodusFile
 from exodusii.api.parallel import ParallelExodusFile
 from exodusii.api.writer import ExodusWriter
@@ -339,3 +340,25 @@ def test_warns_when_file_count_differs_from_num_processors(datadir: Path) -> Non
         pytest.raises(ExodusConsistencyError, match="num_nodes_global"),
     ):
         ParallelExodusFile.open(*files)
+
+
+def test_join_in_small_time_ranges_matches_single_pass(tmp_path, monkeypatch) -> None:
+    paths = _write_strip(tmp_path)
+    whole, pieces = tmp_path / "whole.exo", tmp_path / "pieces.exo"
+    with ParallelExodusFile.open(*paths) as pef:
+        pef.write(whole)
+        monkeypatch.setattr(parallel, "_JOIN_BUFFER_BYTES", 1)
+        pef.write(pieces)
+
+    with ExodusFile.open(whole) as a, ExodusFile.open(pieces) as b:
+        assert a.variables() == b.variables()
+        for name in a.variables():
+            np.testing.assert_array_equal(a.variable(name), b.variable(name), err_msg=name)
+
+
+def test_single_step_reads_match_history(tmp_path) -> None:
+    with ParallelExodusFile.open(*_write_strip(tmp_path)) as pef:
+        history = pef.values("E", on=Entity.ELEMENT, block_id=1)
+        for step, row in enumerate(history):
+            values = pef.values("E", on=Entity.ELEMENT, block_id=1, time=step)
+            np.testing.assert_array_equal(values, row)

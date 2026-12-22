@@ -15,10 +15,11 @@ The matching algorithm mirrors the SEACAS ``exodiff`` ``Compute_Maps``
 strategy from ``map.C``:
 
 1. **Element centroid matching** — For each element block, compute centroids
-   as the mean of node coordinates.  Sort file-2 centroids along the
-   coordinate axis with the greatest spread, then use binary search to find
-   candidate matches within ``matching_tolerance`` for each file-1 centroid.
-   Pick the unique closest candidate.
+   as the mean of node coordinates.  Bin file-1 centroids into cells, then
+   use binary search on the occupied cells to find candidate matches within
+   ``matching_tolerance`` for each file-2 centroid.  Pick the closest
+   candidate.  (``map.C`` searches a window along one axis, which on a
+   structured mesh scans a whole plane of points per query.)
 
 2. **Node map derivation** — For each matched element pair, compare local
    node coordinates between the two elements and build the node-level
@@ -26,7 +27,7 @@ strategy from ``map.C``:
 
 3. **Free-node fallback** — Nodes not reached via element matching (e.g.
    isolated nodes or nodes on disconnected sub-meshes) are matched by a
-   second direct coordinate-based sorted-axis search.
+   second direct coordinate-based search.
 
 4. **Inverse maps** — ``node_map_inv = np.argsort(node_map)`` and
    ``elem_map_inv = np.argsort(elem_map)`` are derived automatically.
@@ -43,7 +44,9 @@ Limitations
 
 from __future__ import annotations
 
+import itertools
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
 
@@ -288,51 +291,34 @@ def build_mesh_map(
         # e_match[j_local] = i_local: file-2 -> file-1, block-local.
         e_match = _match_points_sorted(centers2, centers1, matching_tolerance)
 
-        for j_local, i_local in enumerate(e_match):
-            j_global = goff2 + j_local
-            if i_local == -1:
-                continue
-            i_global = goff1 + int(i_local)
-            if elem_map[j_global] != -1:
-                continue  # already matched
-            elem_map[j_global] = i_global
+        matched = np.nonzero((e_match != -1) & (elem_map[goff2 : goff2 + n_block] == -1))[0]
+        elem_map[goff2 + matched] = goff1 + e_match[matched]
 
-            # Derive node map from matched element local nodes.
-            local_nodes1 = conn1[int(i_local)]  # file-1 node indices (0-based)
-            local_nodes2 = conn2[j_local]  # file-2 node indices (0-based)
-            _match_local_nodes(
-                local_nodes1, local_nodes2, coords1, coords2, node_map, matching_tolerance
-            )
+        # Derive node map from matched element local nodes.
+        _match_local_nodes(
+            conn1[e_match[matched]], conn2[matched], coords1, coords2, node_map, matching_tolerance
+        )
 
     # ── Step 3: Free-node fallback ───────────────────────────────────────
     unmatched2 = np.where(node_map == -1)[0]
     if unmatched2.size > 0:
         # Find corresponding unmatched file-1 nodes.
-        matched1_set = set(node_map[node_map != -1].tolist())
-        all1 = set(range(n_nodes))
-        unmatched1 = np.array(sorted(all1 - matched1_set), dtype=np.int64)
+        free1 = np.ones(n_nodes, dtype=np.bool_)
+        free1[node_map[node_map != -1]] = False
+        unmatched1 = np.nonzero(free1)[0]
 
         if unmatched1.size == unmatched2.size:
             pts1 = coords1[unmatched1]
             pts2 = coords2[unmatched2]
             fallback = _match_points_sorted(pts2, pts1, matching_tolerance)
-            for idx2_local, idx1_local in enumerate(fallback):
-                if idx1_local == -1:
-                    continue
-                j = int(unmatched2[idx2_local])
-                i = int(unmatched1[int(idx1_local)])
-                if node_map[j] == -1:
-                    node_map[j] = i
+            hit = fallback != -1
+            node_map[unmatched2[hit]] = unmatched1[fallback[hit]]
         else:
             # Size mismatch — try direct coordinate matching anyway.
             pts2 = coords2[unmatched2]
             fallback = _match_points_sorted(pts2, coords1, matching_tolerance)
-            for idx2_local, i in enumerate(fallback):
-                if i == -1:
-                    continue
-                j = int(unmatched2[idx2_local])
-                if node_map[j] == -1:
-                    node_map[j] = int(i)
+            hit = fallback != -1
+            node_map[unmatched2[hit]] = fallback[hit]
 
     # ── Step 4: Verify completeness ──────────────────────────────────────
     unmatched_nodes = int(np.sum(node_map == -1))
@@ -481,21 +467,19 @@ def check_sideset_ordinals(exo1, exo2, mesh_map: MeshMap) -> list[str]:
 
         # Build a lookup from file-1 (element_id, side) → True
         pairs1: set[tuple[int, int]] = set(zip(entries1.tolist(), sides1.tolist()))
+        elems1 = set(entries1.tolist())
 
         for k, (eid1_mapped, side2) in enumerate(zip(mapped_e1_1based.tolist(), sides2.tolist())):
             if eid1_mapped < 1:
                 continue
-            # Check if the translated (element, side) pair exists in file-1.
-            if (eid1_mapped, side2) not in pairs1:
-                # Check whether the element itself matched but the side differs.
-                same_elem_diff_side = any(eid1_mapped == e for e, _s in pairs1)
-                if same_elem_diff_side:
-                    warnings_out.append(
-                        f"side set {set_id} entry {k}: element {entries2[k]} "
-                        f"(mapped to {eid1_mapped}) matched but side ordinal "
-                        f"{side2} differs from file-1 — face orientation may differ "
-                        f"after mesh reordering"
-                    )
+            # Report a matched element whose side differs.
+            if (eid1_mapped, side2) not in pairs1 and eid1_mapped in elems1:
+                warnings_out.append(
+                    f"side set {set_id} entry {k}: element {entries2[k]} "
+                    f"(mapped to {eid1_mapped}) matched but side ordinal "
+                    f"{side2} differs from file-1 — face orientation may differ "
+                    f"after mesh reordering"
+                )
 
     return warnings_out
 
@@ -664,11 +648,11 @@ def _centroids(conn: IntArray, coords: FloatArray) -> FloatArray:
 def _match_points_sorted(pts1: FloatArray, pts2: FloatArray, tol: float) -> IntArray:
     """Match each row of *pts1* to the nearest row in *pts2* within *tol*.
 
-    Uses a sorted-axis binary search strategy mirroring SEACAS ``map.C``.
-    For each point in *pts1*, a candidate window is found in *pts2* along
-    the coordinate axis with the greatest spread, then all axes are checked
-    within the window.  When multiple candidates fall within *tol*, the
-    geometrically closest one (Euclidean) is selected.
+    *pts2* is binned into cells more than two tolerances wide, sorted by cell.
+    The tolerance box around a query then touches at most two cells per axis,
+    each found by binary search, so the cost does not depend on how many
+    points share a coordinate plane.  When multiple candidates fall within
+    *tol*, the geometrically closest one (Euclidean) is selected.
 
     Parameters
     ----------
@@ -687,47 +671,63 @@ def _match_points_sorted(pts1: FloatArray, pts2: FloatArray, tol: float) -> IntA
     """
 
     n = len(pts1)
-    m = len(pts2)
-    if n == 0 or m == 0:
-        return np.full(n, -1, dtype=np.int64)
+    result = np.full(n, -1, dtype=np.int64)
+    if n == 0 or len(pts2) == 0:
+        return result
 
     pts1 = np.asarray(pts1, dtype=np.float64)
     pts2 = np.asarray(pts2, dtype=np.float64)
 
-    # Choose primary axis with maximum spread in pts2.
-    ranges = pts2.max(axis=0) - pts2.min(axis=0)
-    primary = int(np.argmax(ranges))
+    # Non-finite points never match.
+    finite1 = np.nonzero(np.isfinite(pts1).all(axis=1))[0]
+    finite2 = np.nonzero(np.isfinite(pts2).all(axis=1))[0]
+    if len(finite1) == 0 or len(finite2) == 0:
+        return result
+    pts2 = pts2[finite2]
 
-    # Sort pts2 by the primary axis.
-    sort_idx = np.argsort(pts2[:, primary])
-    pts2_sorted = pts2[sort_idx]
-    primary_vals = pts2_sorted[:, primary]
+    origin = pts2.min(axis=0)
+    ranges = pts2.max(axis=0) - origin
 
-    result = np.full(n, -1, dtype=np.int64)
+    # Equidistant candidates resolve to the first along the widest axis.
+    order = np.argsort(pts2[:, int(np.argmax(ranges))], kind="stable")
+    pts2 = pts2[order]
+    source = finite2[order]
+
+    # Pad the box so rounding cannot drop a point that passes the exact test.
+    magnitude = max(float(np.abs(pts2).max()), tol)
+    pad = tol + 8.0 * float(np.spacing(magnitude))
+    # At most 2**20 cells per axis, so three axes pack into one int64 key.
+    width = max(float(ranges.max()) / _CELLS_PER_AXIS, 2.5 * pad)
+
+    cells = _cells(pts2, origin, width)
+    keys = _cell_keys(cells)
+    by_cell = np.argsort(keys, kind="stable")
+    keys = keys[by_cell]
+
     ambiguous = 0
-
-    for i in range(n):
-        p = pts1[i]
-
-        lo = int(np.searchsorted(primary_vals, p[primary] - tol))
-        hi = int(np.searchsorted(primary_vals, p[primary] + tol, side="right"))
-        if lo >= hi:
+    for start in range(0, len(finite1), _MATCH_BATCH):
+        rows = finite1[start : start + _MATCH_BATCH]
+        queries = pts1[rows]
+        found_query: list[IntArray] = []
+        found_rank: list[IntArray] = []
+        for query, rank in _box_candidates(queries, origin, width, pad, keys, by_cell):
+            within = np.all(np.abs(pts2[rank] - queries[query]) <= tol, axis=1)
+            found_query.append(query[within])
+            found_rank.append(rank[within])
+        query = np.concatenate(found_query)
+        rank = np.concatenate(found_rank)
+        if not len(query):
             continue
 
-        window = pts2_sorted[lo:hi]  # (W, dim)
-        diffs = np.abs(window - p)  # (W, dim)
-        within = np.all(diffs <= tol, axis=1)  # (W,)
-        hits = np.nonzero(within)[0]
-
-        if len(hits) == 0:
-            continue
-        if len(hits) == 1:
-            result[i] = int(sort_idx[lo + hits[0]])
-        else:
-            ambiguous += 1
-            dist_sq = np.sum((window[hits] - p) ** 2, axis=1)
-            best = hits[int(np.argmin(dist_sq))]
-            result[i] = int(sort_idx[lo + best])
+        if len(query) > 1:
+            dist_sq = np.sum((pts2[rank] - queries[query]) ** 2, axis=1)
+            best = np.lexsort((rank, dist_sq, query))
+            query = query[best]
+            rank = rank[best]
+        first = np.ones(len(query), dtype=np.bool_)
+        first[1:] = query[1:] != query[:-1]
+        result[rows[query[first]]] = source[rank[first]]
+        ambiguous += len(np.unique(query[~first]))
 
     if ambiguous:
         warnings.warn(
@@ -738,26 +738,85 @@ def _match_points_sorted(pts1: FloatArray, pts2: FloatArray, tol: float) -> IntA
     return result
 
 
+_CELLS_PER_AXIS = 2**20
+_CELL_BITS = 21
+_MATCH_BATCH = 2**18
+_MAX_CANDIDATES = 2**21
+
+
+def _cells(points: FloatArray, origin: FloatArray, width: float) -> IntArray:
+    """Return integer cell coordinates; -1 or the last cell means out of range."""
+
+    scaled = np.floor((points - origin) / width)
+    return np.clip(scaled, -1, 2**_CELL_BITS - 1).astype(np.int64)
+
+
+def _cell_keys(cells: IntArray) -> IntArray:
+    key = np.zeros(len(cells), dtype=np.int64)
+    for axis in range(cells.shape[1]):
+        key = (key << _CELL_BITS) | cells[:, axis]
+    return key
+
+
+def _box_candidates(
+    queries: FloatArray,
+    origin: FloatArray,
+    width: float,
+    pad: float,
+    keys: IntArray,
+    by_cell: IntArray,
+) -> Iterator[tuple[IntArray, IntArray]]:
+    """Yield ``(query, candidate)`` index pairs for the cells each query box touches."""
+
+    low = _cells(queries - pad, origin, width)
+    high = _cells(queries + pad, origin, width)
+    straddles = high != low
+
+    for corner in itertools.product((False, True), repeat=queries.shape[1]):
+        upper = np.asarray(corner, dtype=np.bool_)
+        # Skip corners that repeat another corner's cell.
+        cells = np.where(upper, high, low)
+        usable = np.all(straddles | ~upper, axis=1) & np.all(cells >= 0, axis=1)
+        query = np.nonzero(usable)[0]
+        key = _cell_keys(cells[query])
+        begin = np.searchsorted(keys, key)
+        count = np.searchsorted(keys, key, side="right") - begin
+        occupied = count > 0
+        query, begin, count = query[occupied], begin[occupied], count[occupied]
+
+        # Bound memory when many points crowd into one cell.
+        total = np.cumsum(count)
+        first = 0
+        while first < len(query):
+            done = int(total[first - 1]) if first else 0
+            last = max(int(np.searchsorted(total, done + _MAX_CANDIDATES, side="right")), first + 1)
+            counts = count[first:last]
+            offsets = np.repeat(begin[first:last] - (total[first:last] - counts - done), counts)
+            yield (np.repeat(query[first:last], counts), by_cell[offsets + np.arange(len(offsets))])
+            first = last
+        if not len(query):
+            yield query, by_cell[:0]
+
+
 def _match_local_nodes(
-    nodes1: IntArray,
-    nodes2: IntArray,
+    conn1: IntArray,
+    conn2: IntArray,
     coords1: FloatArray,
     coords2: FloatArray,
     node_map: IntArray,
     tol: float,
 ) -> None:
-    """Fill *node_map* entries for nodes shared by a matched element pair.
+    """Fill *node_map* entries for nodes shared by matched element pairs.
 
-    Matches each file-2 local node to the closest file-1 local node
-    within *tol* in all coordinate axes.  Only fills entries that are
-    currently unset (``-1``).
+    Matches each file-2 local node to the closest file-1 local node of the
+    paired element within *tol* in all coordinate axes.  Only fills entries
+    that are currently unset (``-1``); the first element (in row order) that
+    provides a match for a node wins.
 
     Parameters
     ----------
-    nodes1 : array of int64
-        File-1 global (0-based) node indices for the element.
-    nodes2 : array of int64
-        File-2 global (0-based) node indices for the element.
+    conn1, conn2 : array of int64, shape (n_pairs, nodes_per_element)
+        Zero-based connectivity; row ``p`` of each is one matched pair.
     coords1, coords2 : float64 arrays
         Full nodal coordinate arrays.
     node_map : int64 array, modified in place
@@ -767,25 +826,31 @@ def _match_local_nodes(
         Per-axis coordinate tolerance.
     """
 
-    k = len(nodes1)
-    c1 = coords1[nodes1]  # (k, dim)
-    c2 = coords2[nodes2]  # (k, dim)
+    if conn1.size == 0:
+        return
 
-    for j_local in range(k):
-        j_global = int(nodes2[j_local])
-        if node_map[j_global] != -1:
-            continue  # already matched
-        p2 = c2[j_local]
-        # Find closest file-1 local node.
-        diffs = np.abs(c1 - p2)
-        within = np.all(diffs <= tol, axis=1)
-        hits = np.nonzero(within)[0]
-        if len(hits) == 0:
-            continue
-        if len(hits) == 1:
-            node_map[j_global] = int(nodes1[hits[0]])
-        else:
-            # Multiple candidates: pick closest.
-            dist_sq = np.sum((c1[hits] - p2) ** 2, axis=1)
-            best = hits[int(np.argmin(dist_sq))]
-            node_map[j_global] = int(nodes1[best])
+    width = conn1.shape[1]
+    nodes2 = conn2[:, :width].reshape(-1)
+    pending = np.nonzero(node_map[nodes2] == -1)[0]
+
+    # Each pass tries the first untried element of every unset node.  Almost
+    # every node matches on the first pass.
+    while len(pending):
+        _, first = np.unique(nodes2[pending], return_index=True)
+        for start in range(0, len(first), _NODE_BATCH):
+            slots = pending[first[start : start + _NODE_BATCH]]
+            targets = nodes2[slots]
+            candidates = conn1[slots // width]
+            offsets = coords1[candidates] - coords2[targets][:, np.newaxis, :]
+            within = np.all(np.abs(offsets) <= tol, axis=2)
+            dist_sq = np.where(within, np.sum(offsets**2, axis=2), np.inf)
+            best = np.argmin(dist_sq, axis=1)
+            hit = np.nonzero(within.any(axis=1))[0]
+            node_map[targets[hit]] = candidates[hit, best[hit]]
+        untried = np.ones(len(pending), dtype=np.bool_)
+        untried[first] = False
+        pending = pending[untried]
+        pending = pending[node_map[nodes2[pending]] == -1]
+
+
+_NODE_BATCH = 2**17

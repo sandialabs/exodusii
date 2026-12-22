@@ -574,67 +574,40 @@ def _nonnegative_float(value: float, *, name: str) -> float:
 
 
 def _points_in_polygon(points: FloatArray, vertices: FloatArray) -> BoolArray:
-    result = np.zeros(points.shape[0], dtype=np.bool_)
+    """Even-odd test, vectorized over points; the boundary counts as inside."""
 
-    for index, point in enumerate(points):
-        result[index] = _point_in_polygon(cast(FloatArray, point), vertices)
-
-    return result
-
-    return result
-
-
-def _point_in_polygon(point: FloatArray, vertices: FloatArray) -> bool:
-    if _point_on_polygon_boundary(point, vertices):
-        return True
-
-    x = point[0]
-    y = point[1]
-    inside = False
+    x = points[:, 0]
+    y = points[:, 1]
+    inside = np.zeros(len(points), dtype=np.bool_)
+    boundary = np.zeros(len(points), dtype=np.bool_)
     count = vertices.shape[0]
 
     for i in range(count):
-        j = (i - 1) % count
+        boundary |= _points_on_segment(points, vertices[i], vertices[(i + 1) % count])
+
         xi, yi = vertices[i]
-        xj, yj = vertices[j]
-
+        xj, yj = vertices[(i - 1) % count]
+        if yi == yj:
+            continue  # horizontal edges are never crossed
         crosses = (yi > y) != (yj > y)
-        if crosses:
-            x_intersection = (xj - xi) * (y - yi) / (yj - yi) + xi
-            if x < x_intersection:
-                inside = not inside
+        inside ^= crosses & (x < (xj - xi) * (y - yi) / (yj - yi) + xi)
 
-    return inside
+    return np.asarray(inside | boundary, dtype=np.bool_)
 
 
-def _point_on_polygon_boundary(point: FloatArray, vertices: FloatArray) -> bool:
-    count = vertices.shape[0]
-
-    for i in range(count):
-        a = vertices[i]
-        b = vertices[(i + 1) % count]
-        if _point_on_segment(point, a, b):
-            return True
-
-    return False
-
-
-def _point_on_segment(point: FloatArray, a: FloatArray, b: FloatArray) -> bool:
+def _points_on_segment(points: FloatArray, a: FloatArray, b: FloatArray) -> BoolArray:
     segment = b - a
-    relative = point - a
-    cross = segment[0] * relative[1] - segment[1] * relative[0]
+    dx = points[:, 0] - a[0]
+    dy = points[:, 1] - a[1]
+    cross = segment[0] * dy - segment[1] * dx
 
     # Scale-free: relative to the segment and offset lengths.
-    scale = float(np.linalg.norm(segment) * np.linalg.norm(relative))
-    if abs(cross) > 1.0e-12 * scale:
-        return False
-
-    dot = float(np.dot(relative, segment))
-    if dot < 0.0:
-        return False
-
-    length_squared = float(np.dot(segment, segment))
-    return dot <= length_squared
+    length_squared = segment[0] * segment[0] + segment[1] * segment[1]
+    scale = np.sqrt(length_squared) * np.sqrt(dx * dx + dy * dy)
+    dot = dx * segment[0] + dy * segment[1]
+    return np.asarray(
+        (np.abs(cross) <= 1.0e-12 * scale) & (dot >= 0.0) & (dot <= length_squared), dtype=np.bool_
+    )
 
 
 def _points_in_flat_capped_cylinder(

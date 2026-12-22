@@ -25,11 +25,14 @@ bounding_box
     Coordinate-wise minimum and maximum extents.
 """
 
-from typing import cast
-
 import numpy as np
 import numpy.typing as npt
 
+from exodusii.mesh.elements import Hex8
+from exodusii.mesh.elements import Quad4
+from exodusii.mesh.elements import Tet4
+from exodusii.mesh.elements import Tri3
+from exodusii.mesh.elements import element_class
 from exodusii.mesh.elements import element_factory
 from exodusii.mesh.elements import hex8_volumes
 
@@ -167,21 +170,58 @@ def element_volumes(
     connectivity = _connectivity_array(conn)
     coordinate_array = _coordinate_array(coords)
 
-    if _is_hex8(element_type) and connectivity.size and coordinate_array.shape[1] >= 3:
-        # Vectorised fast path; bit-identical to Hex8(...).volume per element.
-        return np.abs(hex8_volumes(coordinate_array[connectivity]))
-
     volumes = np.empty(connectivity.shape[0], dtype=np.float64)
-    for index, node_indices in enumerate(connectivity):
-        volumes[index] = element_factory(element_type, coordinate_array[node_indices]).volume
+    remaining: npt.NDArray[np.intp] = np.arange(len(connectivity))
+    if connectivity.size:
+        # Vectorised fast paths; bit-identical to element_factory(...).volume.
+        remaining = _batch_volumes(element_type, connectivity, coordinate_array, volumes)
+
+    for index in remaining:
+        coord = coordinate_array[connectivity[index]]
+        volumes[index] = element_factory(element_type, coord).volume
 
     return volumes
 
 
-def _is_hex8(element_type: str | bytes) -> bool:
-    if isinstance(element_type, bytes):
-        element_type = element_type.decode("ascii")
-    return element_type.strip().lower() in {"hex", "hex8"}
+def _batch_volumes(
+    element_type: str | bytes, conn: IntArray, coords: FloatArray, volumes: FloatArray
+) -> npt.NDArray[np.intp]:
+    """Fill *volumes* where a vectorised formula applies; return the other rows."""
+
+    everything = np.arange(len(conn))
+    cls, corners = element_class(element_type)
+    dimension = coords.shape[1]
+    if conn.shape[1] < corners:
+        return everything  # the element constructor reports the error
+    corner_coords = coords[conn[:, :corners]]
+
+    if cls is Hex8 and dimension >= 3:
+        volumes[:] = np.abs(hex8_volumes(corner_coords))
+        return everything[:0]
+
+    if cls in (Quad4, Tri3) and dimension >= 2:
+        planar = np.ones(len(conn), dtype=np.bool_)
+        if dimension >= 3:
+            z = corner_coords[:, :, 2]
+            planar = np.all(z == z[:, :1], axis=1)
+        x = corner_coords[planar, :, 0].T
+        y = corner_coords[planar, :, 1].T
+        if cls is Quad4:
+            twice = (x[0] - x[2]) * (y[1] - y[3]) + (x[1] - x[3]) * (y[2] - y[0])
+        else:
+            twice = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0])
+        volumes[planar] = np.abs(0.5 * twice)
+        return np.nonzero(~planar)[0]
+
+    if cls is Tet4 and dimension == 3:
+        a, b, c, d = (corner_coords[:, i] for i in range(4))
+        u = a - d
+        normal = np.cross(b - d, c - d)
+        triple = u[:, 0] * normal[:, 0] + u[:, 1] * normal[:, 1] + u[:, 2] * normal[:, 2]
+        volumes[:] = np.abs(triple) / 6.0
+        return everything[:0]
+
+    return everything
 
 
 def nodal_volumes(
@@ -258,9 +298,21 @@ def nodal_volumes(
     volumes = element_volumes(element_type, connectivity, coordinate_array)
     nodal = np.zeros(num_nodes, dtype=np.float64)
 
-    for element_index, node_indices in enumerate(connectivity):
-        nodal[node_indices] += volumes[element_index] / len(cast(IntArray, node_indices))
+    if connectivity.size == 0:
+        return nodal
 
+    nodes = np.where(connectivity < 0, connectivity + num_nodes, connectivity)
+    weights = np.repeat((volumes / nodes.shape[1])[:, np.newaxis], nodes.shape[1], axis=1)
+
+    # A node repeated within a collapsed element receives a single share.
+    ordered = np.sort(nodes, axis=1)
+    collapsed = np.nonzero(np.any(ordered[:, 1:] == ordered[:, :-1], axis=1))[0]
+    for column in range(1, nodes.shape[1] if len(collapsed) else 0):
+        rows = nodes[collapsed]
+        repeated = np.any(rows[:, :column] == rows[:, column : column + 1], axis=1)
+        weights[collapsed[repeated], column] = 0.0
+
+    nodal += np.bincount(nodes.reshape(-1), weights=weights.reshape(-1), minlength=num_nodes)
     return nodal
 
 

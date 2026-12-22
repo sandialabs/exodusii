@@ -55,6 +55,9 @@ class NetCDFBackend(Protocol):
     def variable(self, name: str, *, default: Any = None, raw: bool = False) -> Any:
         """Return a variable value or raw backend variable."""
 
+    def read_slice(self, name: str, key: Any, *, default: Any = None) -> Any:
+        """Read only ``variable[key]`` from a numeric variable."""
+
     def create_dimension(self, name: str, size: int | None) -> None:
         """Create a dimension."""
 
@@ -65,6 +68,9 @@ class NetCDFBackend(Protocol):
 
     def write_variable(self, name: str, value: Any, *indices: int) -> None:
         """Write a variable or indexed slice of a variable."""
+
+    def write_slice(self, name: str, key: Any, value: Any) -> None:
+        """Write ``variable[key] = value``."""
 
     def attribute(self, name: str, default: Any = None) -> Any:
         """Return a global attribute."""

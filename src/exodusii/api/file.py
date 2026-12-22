@@ -2405,7 +2405,7 @@ class ExodusFile:
 
         block_index = self._block_index(spec.location_entity, block_id)
         variable_name = variable_value_name(on, variable_index, block_index)
-        values = self._backend.variable(variable_name, default=None)
+        values = self._read_history(variable_name, time)
 
         if values is None:
             count = self.block(spec.location_entity, block_id).count
@@ -2413,12 +2413,7 @@ class ExodusFile:
                 return np.full((len(self.times()), count), fill, dtype=np.float64)
             return np.full(count, fill, dtype=np.float64)
 
-        array = np.asarray(values, dtype=np.float64)
-        if time is None:
-            return array
-
-        selection = resolve_time(self.times(), time)
-        return np.asarray(array[selection.index], dtype=np.float64)
+        return np.asarray(values, dtype=np.float64)
 
     def _set_values(
         self,
@@ -2447,20 +2442,15 @@ class ExodusFile:
 
         index = self._set_index(spec.location_entity, set_id)
         variable_name = variable_value_name(on, variable_index, index)
-        values = self._backend.variable(variable_name, default=None)
+        values = self._read_history(variable_name, time)
 
-        set_info = self.set(spec.location_entity, set_id)
         if values is None:
+            set_info = self.set(spec.location_entity, set_id)
             if time is None:
                 return np.full((len(self.times()), set_info.count), fill, dtype=np.float64)
             return np.full(set_info.count, fill, dtype=np.float64)
 
-        array = np.asarray(values, dtype=np.float64)
-        if time is None:
-            return array
-
-        selection = resolve_time(self.times(), time)
-        return np.asarray(array[selection.index], dtype=np.float64)
+        return np.asarray(values, dtype=np.float64)
 
     def _block_index(self, on: Entity | str, block_id: int) -> int:
         spec = block_spec(on)
@@ -2495,37 +2485,50 @@ class ExodusFile:
         selection = resolve_time(self.times(), time)
         return np.asarray(values[selection.index], dtype=np.float64)
 
-    def _nodal_variable_history(self, variable_index: int) -> npt.NDArray[np.float64]:
-        """Return the ``(time_step, num_nodes)`` history of a nodal variable.
+    def _read_history(self, name: str, time: TimeSelector | slice) -> Any:
+        """Read a ``(time_step, ...)`` variable: all steps, a range, or one step.
+
+        Returns ``None`` if the variable is not stored.
+        """
+
+        if time is None:
+            return self._backend.variable(name, default=None)
+        if not self._backend.has_variable(name):
+            return None
+        return self._backend.read_slice(name, self._time_key(time))
+
+    def _time_key(self, time: TimeSelector | slice) -> int | slice:
+        if time is None:
+            return slice(None)
+        if isinstance(time, slice):
+            return time
+        return resolve_time(self.times(), time).index
+
+    def _nodal_variable_values(
+        self, variable_index: int, time: TimeSelector | slice = None
+    ) -> npt.NDArray[np.float64]:
+        """Return nodal values, ``(num_nodes,)`` or ``(time_step, num_nodes)``.
 
         Reads ``vals_nod_var%d`` or, in old ``file_size = 0`` files, the
         combined ``vals_nod_var(time_step, num_nod_var, num_nodes)``.
         """
 
-        values = self._backend.variable(ExodusNames.node_variable(variable_index), default=None)
+        name = ExodusNames.node_variable(variable_index)
+        values = self._read_history(name, time)
         if values is None:
-            combined = self._backend.variable(
-                VariableName.NODE_VARIABLE_VALUES_COMBINED.value, default=None
-            )
-            if combined is None:
+            combined = VariableName.NODE_VARIABLE_VALUES_COMBINED.value
+            if not self._backend.has_variable(combined):
                 raise ExodusLookupError(
                     f"nodal variable {variable_index} has no stored values "
-                    f"({ExodusNames.node_variable(variable_index)!r} or "
-                    f"{VariableName.NODE_VARIABLE_VALUES_COMBINED.value!r})"
+                    f"({name!r} or {combined!r})"
                 )
-            combined_array = np.asarray(combined, dtype=np.float64)
-            return combined_array[:, variable_index - 1, :]
+            key = (self._time_key(time), variable_index - 1, slice(None))
+            values = self._backend.read_slice(combined, key)
         return np.asarray(values, dtype=np.float64)
 
     def _node_values(self, name: str, *, time: TimeSelector = None) -> npt.NDArray[np.float64]:
         variable_index = self._variable_index(Entity.NODE, name)
-        values = self._nodal_variable_history(variable_index)
-
-        if time is None:
-            return values
-
-        selection = resolve_time(self.times(), time)
-        return np.asarray(values[selection.index], dtype=np.float64)
+        return self._nodal_variable_values(variable_index, time)
 
     def _element_values(
         self, name: str, *, time: TimeSelector = None, block: int | None = None
