@@ -27,8 +27,7 @@ Typical usage with :func:`~exodusii.api.query.query`:
 import numbers
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import cmp_to_key
-from typing import cast
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -209,12 +208,12 @@ class Lineout:
                 raise TypeError("single-argument apply expects a structured array")
 
             header = list(structured.dtype.names)
-            dense = np.asarray(structured.tolist(), dtype=np.float64)
+            dense = np.column_stack(
+                [np.asarray(structured[name], dtype=np.float64) for name in header]
+            )
             output_header, output_dense = self._apply_dense(header, dense)
 
-            dtype = np.dtype([(name, "f8") for name in output_header])
-            result = np.asarray(list(zip(*output_dense.T, strict=False)), dtype=dtype)
-            return cast(npt.NDArray[np.void], result)
+            return structured_table(output_header, output_dense)
 
         if isinstance(header_or_structured, np.ndarray):
             raise TypeError("two-argument apply expects a sequence of column names")
@@ -266,10 +265,9 @@ class Lineout:
                 sort_columns.append(column)
 
         if sort_columns and len(output_data):
-            output_data = np.asarray(
-                sorted(output_data.tolist(), key=cmp_to_key(_line_compare(sort_columns))),
-                dtype=np.float64,
-            )
+            # lexsort's last key is the primary one.
+            keys = [output_data[:, column] for column in reversed(sort_columns)]
+            output_data = output_data[np.lexsort(keys)]
 
         if remove_columns:
             remove_columns = sorted(remove_columns, reverse=True)
@@ -407,19 +405,16 @@ def _apply_displacements(
     return header_array.tolist(), output, list(range(start, start + dimension))
 
 
-def _line_compare(columns: Sequence[int]):
-    def compare(left: Sequence[float], right: Sequence[float]) -> int:
-        for column in columns:
-            result = _cmp(left[column], right[column])
-            if result:
-                return result
-        return 0
+def structured_table(
+    names: Sequence[str], dense: npt.NDArray[np.float64], *, metadata: dict[str, Any] | None = None
+) -> npt.NDArray[np.void]:
+    """Return the columns of *dense* as a structured array of ``f8`` fields."""
 
-    return compare
-
-
-def _cmp(left: float, right: float) -> int:
-    return int(left > right) - int(left < right)
+    dtype = np.dtype([(name, "f8") for name in names], metadata=metadata or {})
+    result = np.empty(len(dense), dtype=dtype)
+    for column, name in enumerate(names):
+        result[name] = dense[:, column]
+    return result
 
 
 __all__ = ["Lineout", "lineout"]

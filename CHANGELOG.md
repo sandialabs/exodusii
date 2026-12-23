@@ -55,6 +55,10 @@ and uses semantic versioning once versioned releases are established.
 - `ParallelExodusFile` aggregates with array indexing instead of per-entity
   loops, and joins write histories in bounded ranges of time steps.
 - Vectorized polygon regions, nodal volumes, and quad, tri and tet volumes.
+- `diff` compares variable histories in bounded ranges of steps instead of
+  loading them whole, and no longer rereads all global values for every step.
+- Vectorized ULPs tolerances, matching of interpolated time steps, `Lineout`
+  sorting and `query` results; `print_query` formats rows faster.
 
 ### Added
 

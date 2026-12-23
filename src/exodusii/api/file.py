@@ -2524,24 +2524,23 @@ class ExodusFile:
 
     def _global_values(self, name: str, *, time: TimeSelector = None) -> npt.NDArray[np.float64]:
         variable_index = self._variable_index(Entity.GLOBAL, name)
-        stored = self._backend.variable(VariableName.GLOBAL_VARIABLE_VALUES.value, default=None)
+        variable = VariableName.GLOBAL_VARIABLE_VALUES.value
+        stored = self._backend.variable(variable, default=None, raw=True)
         if stored is None:
             raise ExodusVariableError(
                 f"global variable {name!r} is defined but no values are stored"
             )
+        step = self._time_key(time)
         step_count = len(self.times())
-        if step_count:
-            values = np.asarray(stored, dtype=np.float64).reshape(step_count, -1)[
-                :, variable_index - 1
-            ]
-        else:
-            values = np.empty(0, dtype=np.float64)
+        if not step_count:
+            return np.empty(0, dtype=np.float64)
 
-        if time is None:
-            return values
+        if len(stored.dimensions) == 2:
+            values = self._backend.read_slice(variable, (step, variable_index - 1))
+            return np.asarray(values, dtype=np.float64)
 
-        selection = resolve_time(self.times(), time)
-        return np.asarray(values[selection.index], dtype=np.float64)
+        table = np.asarray(self._backend.variable(variable), dtype=np.float64)
+        return np.asarray(table.reshape(step_count, -1)[step, variable_index - 1])
 
     def _read_history(self, name: str, time: TimeSelector | slice) -> Any:
         """Read a ``(time_step, ...)`` variable: all steps, a range, or one step.

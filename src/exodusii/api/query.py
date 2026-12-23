@@ -30,6 +30,7 @@ import numpy.typing as npt
 
 from exodusii.api.file import ExodusFile
 from exodusii.api.lineout import Lineout
+from exodusii.api.lineout import structured_table
 from exodusii.core.entities import Entity
 from exodusii.core.entities import entity
 from exodusii.core.errors import ExodusInvalidEntityError
@@ -221,6 +222,10 @@ def query(
     return QueryResult(data=data)
 
 
+# Rows converted to Python floats at a time.
+_PRINT_ROWS = 2**16
+
+
 def print_query(
     exo: ExodusFile,
     *variables: str | VariableSelector,
@@ -276,9 +281,11 @@ def print_query(
         if labels:
             stream.write(" " + " ".join(f"{name:>23s}" for name in names) + "\n")
 
-        for row in result.data:
-            # Sign-aligned (" 20.16e") like exodusii < 2.
-            stream.write(" " + " ".join(f"{float(row[name]): 20.16e}" for name in names) + "\n")
+        # Sign-aligned (" 20.16e") like exodusii < 2.
+        line = " " + " ".join(["{: 20.16e}"] * len(names)) + "\n"
+        for start in range(0, len(result.data), _PRINT_ROWS):
+            rows = result.data[start : start + _PRINT_ROWS].tolist()
+            stream.writelines(line.format(*row) for row in rows)
 
 
 def _query_global(
@@ -305,7 +312,7 @@ def _query_global(
             names.append(_stored_name(exo, Entity.GLOBAL, selector.name))
         dense = np.asarray([row], dtype=np.float64)
 
-    return _structured(names, dense, metadata={"entity": Entity.GLOBAL.value})
+    return structured_table(names, dense, metadata={"entity": Entity.GLOBAL.value})
 
 
 def _spatial_time(
@@ -362,7 +369,7 @@ def _query_node(
             names.append(_stored_name(exo, Entity.NODE, selector.name))
 
     dense = np.column_stack(columns) if columns else np.empty((exo.node_count, 0), dtype=np.float64)
-    return _structured(names, dense, metadata=_spatial_metadata(exo, Entity.NODE, selection))
+    return structured_table(names, dense, metadata=_spatial_metadata(exo, Entity.NODE, selection))
 
 
 def _element_center_values(
@@ -417,7 +424,9 @@ def _query_element(
             names.append(_stored_name(exo, Entity.ELEMENT, selector.name))
 
     dense = np.column_stack(columns) if columns else np.empty((element_count, 0), dtype=np.float64)
-    return _structured(names, dense, metadata=_spatial_metadata(exo, Entity.ELEMENT, selection))
+    return structured_table(
+        names, dense, metadata=_spatial_metadata(exo, Entity.ELEMENT, selection)
+    )
 
 
 def _is_qualified(selector: VariableSelector) -> bool:
@@ -485,20 +494,6 @@ def _append_components(
     for axis in range(values.shape[1]):
         columns.append(np.asarray(values[:, axis], dtype=np.float64))
         names.append(component_names[axis])
-
-
-def _structured(
-    names: list[str], dense: npt.ArrayLike, *, metadata: dict[str, Any] | None = None
-) -> npt.NDArray[np.void]:
-    array = np.asarray(dense, dtype=np.float64)
-    dtype = np.dtype([(name, "f8") for name in names], metadata=metadata or {})
-
-    if array.size == 0:
-        result = np.empty((array.shape[0],), dtype=dtype)
-        return cast(npt.NDArray[np.void], result)
-
-    result = np.asarray(list(zip(*array.T, strict=False)), dtype=dtype)
-    return cast(npt.NDArray[np.void], result)
 
 
 __all__ = ["QueryResult", "print_query", "query"]
