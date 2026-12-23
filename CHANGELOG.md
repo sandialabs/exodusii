@@ -22,6 +22,8 @@ and uses semantic versioning once versioned releases are established.
   `require_unique_mapping=True`; it now raises `MeshMatchError`.
 - `diff` treated an infinite value as equal to any other value under the relative,
   combined and eigen tolerances; it now equals only the same infinity.
+- `diff` ignored NaN coordinates and time values; like NaN results, they are now
+  differences unless NaNs are ignored.
 - Joining side sets assigned distribution factors to the wrong sides when only
   some component files store them; the others now contribute 1.0.  Edge, face
   and element sets had the same gap.
@@ -42,6 +44,9 @@ and uses semantic versioning once versioned releases are established.
 
 - `diff` warns about sets that are in only one file, about node and side sets
   with different members, and when a command file selects no variables.
+
+- License labels in the source headers, package metadata and docs now match the
+  `LICENSE` file (two-clause BSD).
 
 ### Performance
 

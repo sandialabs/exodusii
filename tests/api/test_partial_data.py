@@ -238,3 +238,16 @@ def test_diff_warns_about_differing_sets(tmp_path: Path) -> None:
     ]
     assert "node lists are not the same" in diff(first, other_nodes).warnings[0]
     assert diff(first, reordered).warnings == []
+
+
+@pytest.mark.parametrize("where", ["coordinates", "times"])
+def test_diff_reports_nan_coordinates_and_times(tmp_path: Path, where: str) -> None:
+    paths = [tmp_path / "a.exo", tmp_path / "b.exo"]
+    for path, value in zip(paths, (1.0, float("nan")), strict=True):
+        with ExodusWriter.create(path) as w:
+            w.initialize("t", 2, 2, 0)
+            w.write_coordinates([[0.0, 0.0], [value if where == "coordinates" else 1.0, 0.0]])
+            w.write_time(value if where == "times" else 1.0)
+    for first, second in (paths, paths[::-1], [paths[1], paths[1]]):
+        assert not diff(first, second).same
+        assert diff(first, second, DiffOptions(ignore_nans=True)).same

@@ -1078,6 +1078,13 @@ def _compare_coordinates(
     delta = opts.coordinate_tolerance.delta_array(coords1, coords2)
     max_delta, _ = _worst(delta)
     result.coordinate_max_delta = max_delta
+    # The tolerance formulas are false for NaN, so check for it separately.
+    nan_nodes = np.nonzero(np.any(np.isnan(coords1) | np.isnan(coords2), axis=1))[0]
+    if len(nan_nodes) and not opts.ignore_nans:
+        result.errors.append(
+            f"coordinates of {len(nan_nodes)} node(s) are NaN in one or both files "
+            f"(first: node {int(nan_nodes[0]) + 1} of the first file)"
+        )
     if np.any(opts.coordinate_tolerance.diff_array(coords1, coords2)):
         result.errors.append(f"coordinates differ (max delta {max_delta:.6e})")
 
@@ -1132,7 +1139,8 @@ def _compare_times(
     for i1, i2, _prop in steps:
         t1 = float(times1[i1]) * ts.time_value_scale + ts.time_value_offset
         t2 = float(times2[i2])
-        if opts.time_tolerance.diff(t1, t2):
+        nan_time = not opts.ignore_nans and bool(np.isnan(t1) or np.isnan(t2))
+        if nan_time or opts.time_tolerance.diff(t1, t2):
             result.differences.append(
                 f"time value differs at step {i1 + 1}: {times1[i1]:.6e} != {times2[i2]:.6e}"
             )
