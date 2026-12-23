@@ -573,6 +573,7 @@ class Tolerance:
 
         return np.asarray(np.broadcast_to(mask, shape), dtype=bool)
 
+    @np.errstate(divide="ignore", invalid="ignore")  # infinities are handled last
     def delta_array(self, a: npt.ArrayLike, b: npt.ArrayLike) -> npt.NDArray[np.float64]:
         """Return an element-wise ``delta`` array for two equal-shaped arrays.
 
@@ -618,11 +619,10 @@ class Tolerance:
 
         ax, ay = np.abs(x), np.abs(y)
 
-        with np.errstate(invalid="ignore"):
-            if self.use_old_floor:
-                active = np.abs(x - y) >= self.floor
-            else:
-                active = (ax >= self.floor) | (ay >= self.floor)
+        if self.use_old_floor:
+            active = np.abs(x - y) >= self.floor
+        else:
+            active = (ax >= self.floor) | (ay >= self.floor)
 
         if not np.any(active):
             return out
