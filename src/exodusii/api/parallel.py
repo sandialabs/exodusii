@@ -17,6 +17,7 @@ import numpy as np
 import numpy.typing as npt
 
 from exodusii.api.file import ExodusFile
+from exodusii.api.file import named_truth_table
 from exodusii.api.writer import ExodusWriter
 from exodusii.core.entities import Entity
 from exodusii.core.entities import entity
@@ -876,6 +877,9 @@ class ParallelExodusFile:
 
         return self._files[0].variable_names(on)
 
+    def _variable_name_table(self, ent: Entity) -> tuple[str, ...]:
+        return self._files[0]._variable_name_table(ent)
+
     def ids(self, on: Entity | str) -> npt.NDArray[np.int64]:
         """Return logical global IDs for nodes, elements, blocks, or sets.
 
@@ -1135,7 +1139,8 @@ class ParallelExodusFile:
         the per-file ``elem_num_map``.  Duplicate ``(element_gid, side)`` pairs
         that arise from border elements shared across processor boundaries are
         deduplicated; the distribution factor for the first occurrence of each
-        unique pair is retained.
+        unique pair is retained.  Where only some component files store
+        distribution factors, the others contribute 1.0.
 
         Parameters
         ----------
@@ -1174,6 +1179,7 @@ class ParallelExodusFile:
         gid_parts: list[npt.NDArray[np.int64]] = []
         side_parts: list[npt.NDArray[np.int64]] = []
         factor_parts: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.int64]] | None] = []
+        node_counts: list[npt.NDArray[np.int64] | None] = []
         name = ""
 
         for file_index, file in enumerate(self._files):
@@ -1187,6 +1193,7 @@ class ParallelExodusFile:
 
             gid_parts.append(self._local_set_global_labels(file_index, side_set, Entity.SIDE_SET))
             side_parts.append(np.asarray(side_set.sides, dtype=np.int64))
+            node_counts.append(file._side_node_counts(side_set))
             factors = side_set.dist_facts
             if factors is None:
                 factor_parts.append(None)
@@ -1200,7 +1207,9 @@ class ParallelExodusFile:
             factor_parts.append((np.asarray(factors, dtype=np.float64), counts))
 
         if not gid_parts:
-            raise ExodusLookupError(f"side_set ID {set_id} not found")
+            return self._empty_set(Entity.SIDE_SET, set_id)
+
+        complete_factors = _complete_side_factors(factor_parts, node_counts, set_id=set_id)
 
         # Keep the first occurrence of each (element, side), in encounter order.
         elements = np.concatenate(gid_parts)
@@ -1211,12 +1220,10 @@ class ParallelExodusFile:
 
         kept_factors: list[npt.NDArray[np.float64]] = []
         start = 0
-        for gids, factors in zip(gid_parts, factor_parts, strict=True):
-            keep = kept[start : start + len(gids)]
-            start += len(gids)
-            if factors is not None and keep.any():
-                values, counts = factors
-                kept_factors.append(values[np.repeat(keep, counts)])
+        for values, counts in complete_factors:
+            keep = kept[start : start + len(counts)]
+            start += len(counts)
+            kept_factors.append(values[np.repeat(keep, counts)])
 
         elements = elements[kept]
         sides = sides[kept]
@@ -1609,6 +1616,7 @@ class ParallelExodusFile:
         labels: list[npt.NDArray[np.int64]] = []
         extras: list[npt.NDArray[np.int64]] = []
         factors: list[npt.NDArray[np.float64]] = []
+        any_factors = False
         name = ""
 
         for file_index, file in enumerate(self._files):
@@ -1626,17 +1634,20 @@ class ParallelExodusFile:
             if local_set.extra_entries is not None:
                 extras.append(np.asarray(local_set.extra_entries, dtype=np.int64)[positions])
             if local_set.dist_facts is not None:
+                any_factors = True
                 factors.append(np.asarray(local_set.dist_facts, dtype=np.float64)[positions])
+            else:
+                factors.append(np.ones(len(local_labels), dtype=np.float64))
 
         if not labels:
-            raise ExodusLookupError(f"{on.value} ID {set_id} not found")
+            return self._empty_set(on, set_id)
 
         # Do NOT deduplicate: element/edge/face sets may legitimately contain
         # duplicate entries (the same object referenced multiple times).  The
         # raw Exodus API (ex_get_set) returns entries without deduplication.
         entries = np.concatenate(labels)
         extra = np.concatenate(extras) if extras else None
-        dist = np.concatenate(factors) if factors else None
+        dist = np.concatenate(factors) if any_factors else None
 
         return SetInfo(
             id=set_id,
@@ -1650,14 +1661,34 @@ class ParallelExodusFile:
             distribution_values=dist,
         )
 
+    def _empty_set(self, on: Entity, set_id: int) -> SetInfo:
+        """Return a set that is defined but has no entries in any file."""
+
+        if not _contains(self.set_ids(on), set_id):
+            raise ExodusLookupError(f"{on.value} ID {set_id} not found")
+
+        names = (
+            file.set(on, set_id).name for file in self._files if _contains(file.set_ids(on), set_id)
+        )
+        empty = np.asarray([], dtype=np.int64)
+        return SetInfo(
+            id=set_id,
+            index=_one_based_index(self.set_ids(on), set_id),
+            entity=on,
+            count=0,
+            name=next((name for name in names if name), ""),
+            entries=empty,
+            extra_entries=empty if on is Entity.SIDE_SET else None,
+        )
+
     def _distribution_factors_for_write(
         self, on: Entity, set_info: SetInfo
     ) -> npt.NDArray[np.float64] | None:
         """Return distribution factors to write to a joined serial file.
 
         Follows SEACAS epu: node-set factors are always written (components
-        without stored factors contribute 1.0); other sets carry the factors
-        the components store.  Nemesis ``*_df_cnt_global`` counts are not
+        without stored factors contribute 1.0); other sets have factors only
+        if some component stores them.  Nemesis ``*_df_cnt_global`` counts are not
         authoritative -- they are routinely 0 even when every component stores
         factors (e.g. ``tests/data/mkmesh.par.*``).
         """
@@ -2038,35 +2069,35 @@ class ParallelExodusFile:
             writer.define_node_variables(node_names)
         if element_names:
             writer.define_element_variables(
-                element_names, truth_table=self.variable_truth_table(Entity.ELEMENT)
+                element_names, truth_table=named_truth_table(self, Entity.ELEMENT)
             )
         if edge_names:
             writer.define_edge_variables(
-                edge_names, truth_table=self.variable_truth_table(Entity.EDGE)
+                edge_names, truth_table=named_truth_table(self, Entity.EDGE)
             )
         if face_names:
             writer.define_face_variables(
-                face_names, truth_table=self.variable_truth_table(Entity.FACE)
+                face_names, truth_table=named_truth_table(self, Entity.FACE)
             )
         if node_set_names:
             writer.define_node_set_variables(
-                node_set_names, truth_table=self.variable_truth_table(Entity.NODE_SET)
+                node_set_names, truth_table=named_truth_table(self, Entity.NODE_SET)
             )
         if side_set_names:
             writer.define_side_set_variables(
-                side_set_names, truth_table=self.variable_truth_table(Entity.SIDE_SET)
+                side_set_names, truth_table=named_truth_table(self, Entity.SIDE_SET)
             )
         if edge_set_names:
             writer.define_edge_set_variables(
-                edge_set_names, truth_table=self.variable_truth_table(Entity.EDGE_SET)
+                edge_set_names, truth_table=named_truth_table(self, Entity.EDGE_SET)
             )
         if face_set_names:
             writer.define_face_set_variables(
-                face_set_names, truth_table=self.variable_truth_table(Entity.FACE_SET)
+                face_set_names, truth_table=named_truth_table(self, Entity.FACE_SET)
             )
         if element_set_names:
             writer.define_element_set_variables(
-                element_set_names, truth_table=self.variable_truth_table(Entity.ELEMENT_SET)
+                element_set_names, truth_table=named_truth_table(self, Entity.ELEMENT_SET)
             )
 
         for step, time in enumerate(self.times(), start=1):
@@ -2360,6 +2391,9 @@ class ParallelExodusFile:
         slow for large decomposed legacy fixtures.  Node and block variables
         are moved in ranges of time steps to bound memory use.
         """
+
+        if not len(self.times()):
+            return
 
         if global_names:
             values = np.column_stack(
@@ -2928,6 +2962,46 @@ def _pair_codes(
     _, major = np.unique(first, return_inverse=True)
     minors, minor = np.unique(second, return_inverse=True)
     return np.asarray(major * len(minors) + minor, dtype=np.int64)
+
+
+def _complete_side_factors(
+    parts: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.int64]] | None],
+    node_counts: list[npt.NDArray[np.int64] | None],
+    *,
+    set_id: int,
+) -> list[tuple[npt.NDArray[np.float64], npt.NDArray[np.int64]]]:
+    """Return ``(factors, factors per side)`` for every component file.
+
+    Exodus takes missing factors as 1.0.  If only some files store them, the
+    others must be filled in or the factors that follow shift to other sides.
+    Returns an empty list if no file stores factors.
+    """
+
+    stored = [
+        (part[1], nodes) for part, nodes in zip(parts, node_counts, strict=True) if part is not None
+    ]
+    if not stored:
+        return []
+
+    per_node = all(nodes is not None and np.array_equal(counts, nodes) for counts, nodes in stored)
+    widths = np.unique(np.concatenate([counts for counts, _ in stored]))
+
+    complete: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.int64]]] = []
+    for part, nodes in zip(parts, node_counts, strict=True):
+        if part is not None:
+            complete.append(part)
+            continue
+        if per_node and nodes is not None:
+            counts = nodes
+        elif not per_node and len(widths) == 1 and nodes is not None:
+            counts = np.full(len(nodes), widths[0], dtype=np.int64)
+        else:
+            raise ExodusConsistencyError(
+                f"side_set {set_id}: only some component files store distribution factors, "
+                "and the number missing from the others cannot be determined"
+            )
+        complete.append((np.ones(int(counts.sum()), dtype=np.float64), counts))
+    return complete
 
 
 def _plausible_global_ids(global_ids: npt.ArrayLike, local_ids: npt.ArrayLike) -> bool:

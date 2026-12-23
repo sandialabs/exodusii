@@ -20,6 +20,33 @@ and uses semantic versioning once versioned releases are established.
 - `nodal_volumes` lost part of the volume of collapsed elements.
 - `build_mesh_map` accepted several items matched to one position despite
   `require_unique_mapping=True`; it now raises `MeshMatchError`.
+- `diff` treated an infinite value as equal to any other value under the relative,
+  combined and eigen tolerances; it now equals only the same infinity.
+- `diff` ignored NaN coordinates and time values; like NaN results, they are now
+  differences unless NaNs are ignored.
+- Joining side sets assigned distribution factors to the wrong sides when only
+  some component files store them; the others now contribute 1.0.  Edge, face
+  and element sets had the same gap.
+- `displacements` and displaced coordinates swapped components when the
+  displacement variables were not stored in x, y, z order.
+- Blank variable names shifted the truth-table lookup, so `diff` could skip a
+  variable; copying and joining such files failed.
+- Side, edge, face and element sets that are empty in every component file, and
+  global variables or coordinate queries in files without time steps, raised.
+- `diff` raised on renumbered meshes without time steps and on an automatic step
+  offset when the second file has more steps.
+- `diff` command-line flags override only what they name in a command file, also
+  when given their default value; `--stop`, for example, used to discard
+  `INTERPOLATE`.
+- YAML command files over 4 KB were not recognized without a `.yaml` suffix.
+
+### Changed
+
+- `diff` warns about sets that are in only one file, about node and side sets
+  with different members, and when a command file selects no variables.
+
+- The license is MIT throughout, as the source headers already said; `LICENSE`,
+  the package metadata and the docs said BSD.
 
 ### Performance
 

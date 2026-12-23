@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 
 from exodusii.api.file import ExodusFile
+from exodusii.api.file import named_truth_table
 from exodusii.api.writer import ExodusWriter
 from exodusii.core.entities import Entity
 from exodusii.core.schema import variable_spec
@@ -287,7 +288,7 @@ def _define_variables_if_present(source: Any, target: ExodusWriter, on: Entity) 
     truth_table = None
     spec = variable_spec(on)
     if spec.truth_table_variable is not None:
-        truth_table = source.variable_truth_table(on)
+        truth_table = named_truth_table(source, on)
 
     if on is Entity.GLOBAL:
         target.define_global_variables(names)

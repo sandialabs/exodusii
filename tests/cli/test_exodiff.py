@@ -10,9 +10,14 @@ from pathlib import Path
 
 import numpy as np
 
+from exodusii.api.command_file import read_command_file
+from exodusii.api.diff import DiffOptions
+from exodusii.api.diff import TimeSelection
 from exodusii.api.writer import ExodusWriter
 from exodusii.cli.exodiff import Diff
 from exodusii.cli.exodiff import main
+from exodusii.core.tolerance import Tolerance
+from exodusii.core.tolerance import ToleranceMode
 
 _SAME = 0
 _ERROR = 1
@@ -552,3 +557,57 @@ def test_time_tolerance_follows_default_tolerance(tmp_path: Path) -> None:
 
     assert main([str(a), str(b)], file=StringIO()) == _DIFFERENT
     assert main(["--absolute", "-t", "0.01", str(a), str(b)], file=StringIO()) == _SAME
+
+
+# ---------------------------------------------------------------------------
+# Command-line flags on top of a command file
+# ---------------------------------------------------------------------------
+
+
+def _effective_options(tmp_path: Path, text: str, *flags: str) -> DiffOptions:
+    command_file = tmp_path / "commands.txt"
+    command_file.write_text(text)
+    emitted = tmp_path / "effective.yaml"
+    argv = ["a.exo", "b.exo", "-f", str(command_file), "--emit-options", str(emitted), *flags]
+    assert main(argv) == 0
+    return read_command_file(emitted).options
+
+
+def test_time_flags_keep_the_rest_of_the_command_file(tmp_path: Path) -> None:
+    text = "INTERPOLATE\nEXCLUDE TIMES 2\nSTEP OFFSET 1\n"
+    options = _effective_options(tmp_path, text, "--stop", "5", "--exclude-steps", "3")
+    assert options.time_selection == TimeSelection(
+        stop=5, interpolating=True, time_step_offset=1, exclude_steps=frozenset({2, 3})
+    )
+
+
+def test_tolerance_flags_keep_the_rest_of_the_command_file(tmp_path: Path) -> None:
+    text = "DEFAULT TOLERANCE RELATIVE 1e-3\n"
+    options = _effective_options(tmp_path, text, "--floor", "1e-12")
+    assert options.default_tolerance == Tolerance(ToleranceMode.RELATIVE, 1.0e-3, 1.0e-12)
+
+
+def test_flag_equal_to_its_default_overrides_the_command_file(tmp_path: Path) -> None:
+    text = "DEFAULT TOLERANCE RELATIVE 1e-3\nCOORDINATES ABSOLUTE 1e-2\nSTEP OFFSET 1\n"
+    flags = ("-t", "1e-6", "--coordinate-tolerance", "1e-6", "-T", "0")
+    options = _effective_options(tmp_path, text, *flags)
+    assert options.default_tolerance.value == 1.0e-6
+    assert options.coordinate_tolerance.value == 1.0e-6
+    assert options.time_selection is None
+
+
+def test_infinite_value_exits_different(tmp_path: Path) -> None:
+    first, second = tmp_path / "a.exo", tmp_path / "b.exo"
+    _write_ms(first, temp_fn=lambda s: 1.0)
+    _write_ms(second, temp_fn=lambda s: float("inf") if s == 3 else 1.0)
+    assert main([str(first), str(second)]) == 2
+
+
+def test_command_file_without_variables_warns(tmp_path: Path, capsys) -> None:
+    first, second = tmp_path / "a.exo", tmp_path / "b.exo"
+    _write_ms(first)
+    _write_ms(second)
+    command_file = tmp_path / "commands.txt"
+    command_file.write_text("DEFAULT TOLERANCE RELATIVE 1e-3\n")
+    assert main([str(first), str(second), "-f", str(command_file)]) == 0
+    assert "no variables were compared" in capsys.readouterr().out

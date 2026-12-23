@@ -160,7 +160,7 @@ class CommandFileReader(ABC):
         path
             The file path (its suffix may be inspected).
         head
-            The first portion of the file's text content.
+            The file's text content.
         """
 
     @abstractmethod
@@ -182,7 +182,7 @@ def command_file_reader(path: str | Path) -> CommandFileReader:
     """
 
     p = Path(path)
-    head = p.read_text()[:4096]
+    head = p.read_text()  # all of it: a truncated YAML document may not parse
     # YAML is preferred; try it first, then fall back to the exodiff text form.
     if YamlCommandFileReader.sniff(p, head):
         return YamlCommandFileReader(p)

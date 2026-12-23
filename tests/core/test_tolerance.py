@@ -184,3 +184,25 @@ def test_scalar_floor_includes_the_boundary() -> None:
     tol = Tolerance.make("absolute", 0.1, floor=1.0)
     assert not tol.diff(1.0, -1.0)  # both |v| <= floor: skipped
     assert tol.diff_array([1.0], [-1.0])[0]  # field test: |v| >= floor is active
+
+
+@pytest.mark.parametrize("mode", [mode for mode in ToleranceMode if mode.value != "ignore"])
+def test_infinity_matches_only_itself(mode: ToleranceMode) -> None:
+    tol = Tolerance(mode, 1.0e-6)
+    inf = float("inf")
+    eigen = mode.value.startswith("eigen")
+    pairs = [
+        (inf, 1.0, True),
+        (0.0, -inf, True),
+        (inf, inf, False),
+        (-inf, -inf, False),
+        (inf, -inf, not eigen),
+    ]
+    a = [pair[0] for pair in pairs]
+    b = [pair[1] for pair in pairs]
+    expected = [pair[2] for pair in pairs]
+    assert [tol.diff(x, y) for x, y in zip(a, b, strict=True)] == expected
+    assert tol.diff_array(a, b).tolist() == expected
+    deltas = [inf if differs else 0.0 for differs in expected]
+    assert [tol.delta(x, y) for x, y in zip(a, b, strict=True)] == deltas
+    assert tol.delta_array(a, b).tolist() == deltas
