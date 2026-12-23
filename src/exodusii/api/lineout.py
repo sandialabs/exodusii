@@ -28,6 +28,7 @@ import numbers
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from typing import cast
 
 import numpy as np
 import numpy.typing as npt
@@ -411,7 +412,7 @@ def structured_table(
     """Return the columns of *dense* as a structured array of ``f8`` fields."""
 
     dtype = np.dtype([(name, "f8") for name in names], metadata=metadata or {})
-    result = np.empty(len(dense), dtype=dtype)
+    result = cast(npt.NDArray[np.void], np.empty(len(dense), dtype=dtype))
     for column, name in enumerate(names):
         result[name] = dense[:, column]
     return result
