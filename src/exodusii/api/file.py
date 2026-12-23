@@ -11,6 +11,7 @@ attributes, and metadata.  The class supports the context-manager protocol so
 files are closed automatically when used in a ``with`` statement.
 """
 
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -573,13 +574,30 @@ class ExodusFile:
     def _side_factor_counts(self, side_set: SetInfo) -> npt.NDArray[np.int64] | None:
         """Return how many distribution factors each side of a side set owns.
 
-        A side owns one factor per node, so sides of mixed shape (wedges,
-        pyramids, shells, several element types) own different numbers.
-        Returns ``None`` if the stored factors cannot be assigned to sides.
+        Normally one per node (see :meth:`_side_node_counts`); otherwise the
+        same number for every side.  Returns ``None`` if the stored factors
+        cannot be assigned to sides.
         """
 
         factors = side_set.dist_facts
         if side_set.elems is None or side_set.sides is None or factors is None:
+            return None
+        counts = self._side_node_counts(side_set)
+        if counts is not None and int(counts.sum()) == len(factors):
+            return counts
+        count = len(np.asarray(side_set.elems))
+        if count and len(factors) % count == 0:
+            return np.full(count, len(factors) // count, dtype=np.int64)
+        return None
+
+    def _side_node_counts(self, side_set: SetInfo) -> npt.NDArray[np.int64] | None:
+        """Return the node count of each side of a side set.
+
+        Sides of mixed shape (wedges, pyramids, shells, several element types)
+        have different counts.  Returns ``None`` if any side is not recognized.
+        """
+
+        if side_set.elems is None or side_set.sides is None:
             return None
         elements = np.asarray(side_set.elems, dtype=np.int64) - 1
         sides = np.asarray(side_set.sides, dtype=np.int64)
@@ -601,11 +619,7 @@ class ExodusFile:
                 )
                 counts[rows[sides[rows] == side]] = nodes or 0
 
-        if np.all(counts > 0) and int(counts.sum()) == len(factors):
-            return counts
-        if count and len(factors) % count == 0:
-            return np.full(count, len(factors) // count, dtype=np.int64)
-        return None
+        return counts if np.all(counts > 0) else None
 
     def init_params(self) -> InitParams:
         """Return top-level initialization parameters for the database.
@@ -814,8 +828,8 @@ class ExodusFile:
         Raises
         ------
         ValueError
-            If displacement-like variable names are found but their count does
-            not equal :attr:`dimension`.
+            If displacement-like variable names are found but there is not
+            exactly one for each spatial dimension.
 
         Examples
         --------
@@ -834,7 +848,9 @@ class ExodusFile:
 
         if not found:
             return ()
-        if len(found) != self.dimension:
+        # File order is arbitrary; callers rely on x, y, z order.
+        found = tuple(sorted(found, key=lambda name: name[-1].lower()))
+        if "".join(name[-1].lower() for name in found) != "xyz"[: self.dimension]:
             raise ValueError("incorrect number of displacement variable names found")
 
         return found
@@ -2513,9 +2529,13 @@ class ExodusFile:
             raise ExodusVariableError(
                 f"global variable {name!r} is defined but no values are stored"
             )
-        values = np.asarray(stored, dtype=np.float64).reshape(len(self.times()), -1)[
-            :, variable_index - 1
-        ]
+        step_count = len(self.times())
+        if step_count:
+            values = np.asarray(stored, dtype=np.float64).reshape(step_count, -1)[
+                :, variable_index - 1
+            ]
+        else:
+            values = np.empty(0, dtype=np.float64)
 
         if time is None:
             return values
@@ -2599,6 +2619,26 @@ class ExodusFile:
             return ""
 
         return names[zero_based_index]
+
+
+def named_truth_table(source: Any, on: Entity) -> npt.NDArray[np.int64] | None:
+    """Return the truth table columns matching ``source.variable_names(on)``.
+
+    The stored table also has a column for every blank name.  Variables in such
+    slots cannot be selected, so copies and joins leave them out (with a
+    warning if any holds values).
+    """
+
+    table = source.variable_truth_table(on)
+    if table is None:
+        return None
+    table = np.asarray(table, dtype=np.int64)
+    if table.shape[1] == len(source.variable_names(on)):
+        return table
+    named = np.asarray([bool(name) for name in source._variable_name_table(on)], dtype=np.bool_)
+    if np.any(table[:, ~named]):
+        warnings.warn(f"dropping {on.value} variables that have no name", stacklevel=2)
+    return table[:, named]
 
 
 def _one_based_name_index(names: tuple[str, ...], requested: str) -> int:

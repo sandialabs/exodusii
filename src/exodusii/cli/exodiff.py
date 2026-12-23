@@ -82,7 +82,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "-t",
         "--tolerance",
         type=float,
-        default=1.0e-6,
+        default=None,
         metavar="VALUE",
         help="Default tolerance value. [default: 1e-6]",
     )
@@ -146,7 +146,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     tol.add_argument(
         "--floor",
         type=float,
-        default=0.0,
+        default=None,
         metavar="VALUE",
         help="Floor below which values are treated as equal. [default: 0]",
     )
@@ -156,7 +156,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     tol.add_argument(
         "--coordinate-tolerance",
         type=float,
-        default=1.0e-6,
+        default=None,
         metavar="VALUE",
         help="Absolute tolerance for nodal coordinates. [default: 1e-6]",
     )
@@ -198,7 +198,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "-T",
         "--time-step-offset",
         type=int,
-        default=0,
+        default=None,
         metavar="N",
         help="Offset: file1_step = file2_step + N.",
     )
@@ -215,12 +215,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     ts.add_argument(
         "--stop",
         type=int,
-        default=-1,
+        default=None,
         metavar="N",
         help="Last file-2 step to compare, inclusive. [default: all]",
     )
     ts.add_argument(
-        "--increment", type=int, default=1, metavar="N", help="Step stride. [default: 1]"
+        "--increment", type=int, default=None, metavar="N", help="Step stride. [default: 1]"
     )
     ts.add_argument(
         "--exclude-steps",
@@ -232,21 +232,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     ts.add_argument(
         "--time-scale",
         type=float,
-        default=1.0,
+        default=None,
         metavar="S",
         help="Multiply file-1 time values by S before matching. [default: 1.0]",
     )
     ts.add_argument(
         "--time-offset",
         type=float,
-        default=0.0,
+        default=None,
         metavar="O",
         help="Add O to file-1 time values before matching. [default: 0.0]",
     )
     ts.add_argument(
         "--final-time-tolerance",
         type=float,
-        default=0.0,
+        default=None,
         metavar="VALUE",
         help=(
             "With --interpolate, the last file-1 time must match the last file-2 "
@@ -299,7 +299,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     mm.add_argument(
         "--matching-tolerance",
         type=float,
-        default=1.0e-6,
+        default=None,
         metavar="VALUE",
         help=(
             "Per-axis spatial tolerance used when building the mesh map. "
@@ -391,85 +391,37 @@ def _options_from_args(args: argparse.Namespace) -> tuple[DiffOptions, list[str]
     When ``--command-file`` is given, the file provides the base options and
     any *explicitly set* command-line flags override the corresponding fields.
     """
+    # Flags the user did not give are None (or empty), so that a value equal to
+    # a flag's default still overrides the command file.
     warnings: list[str] = []
-    base: DiffOptions | None = None
-    if getattr(args, "command_file", None):
+    overrides: dict[str, Any] = {}
+    if args.command_file:
         from exodusii.api.command_file import read_command_file
 
         parsed = read_command_file(args.command_file)
         base = parsed.options
         warnings.extend(parsed.warnings)
+        if _tolerance_flags_set(args):
+            overrides["time_tolerance"] = _override_tolerance(base.time_tolerance, args)
+    else:
+        base = DiffOptions()
+        # As in exodiff, times use the default tolerance.
+        overrides["time_tolerance"] = _override_tolerance(base.default_tolerance, args)
 
-    mode = ToleranceMode.parse(args.mode) if args.mode else ToleranceMode.RELATIVE
-    default_tol = Tolerance(
-        mode=mode,
-        value=float(args.tolerance),
-        floor=float(args.floor),
-        use_old_floor=bool(args.use_old_floor),
-    )
-    coord_tol = Tolerance(
-        mode=ToleranceMode.ABSOLUTE,
-        value=float(args.coordinate_tolerance),
-        floor=0.0,
-        use_old_floor=bool(args.use_old_floor),
-    )
-    start = _parse_start(args.start)
-    exclude_steps = _parse_exclude_steps(args.exclude_steps)
-    step_offset = int(args.time_step_offset)
-    if args.auto_step_offset:
-        step_offset = STEP_OFFSET_AUTOMATIC
-    elif args.match_step_offset:
-        step_offset = STEP_OFFSET_MATCH
-    time_sel = TimeSelection(
-        start=start,
-        stop=int(args.stop),
-        increment=int(args.increment),
-        time_step_offset=step_offset,
-        exclude_steps=exclude_steps,
-        time_value_scale=float(args.time_scale),
-        time_value_offset=float(args.time_offset),
-        interpolating=bool(args.interpolate),
-    )
-
-    final_tol = Tolerance(ToleranceMode.RELATIVE, float(args.final_time_tolerance), 0.0)
-
-    options: DiffOptions
-
-    if base is None:
-        options = DiffOptions(
-            default_tolerance=default_tol,
-            coordinate_tolerance=coord_tol,
-            # As in exodiff, times use the default tolerance.
-            time_tolerance=default_tol,
-            exclude=frozenset(args.exclude),
-            ignore_case=not args.case_sensitive,
-            time_selection=time_sel,
-            compare_coordinates=not args.no_coordinates,
-            compare_attributes=not args.no_attributes,
-            show_all=bool(args.show_all),
-            coordinate_matching=bool(args.match_coordinates),
-            matching_tolerance=float(args.matching_tolerance),
-            require_unique_mapping=not bool(args.allow_partial_match),
-            match_ids=not bool(args.match_file_order),
-            ignore_nans=bool(args.ignore_nans),
-            final_time_tolerance=final_tol,
-        )
-        return options, warnings
-
-    # A command file supplied the base options; layer explicitly-set CLI flags
-    # on top (CLI wins).  A flag is "explicitly set" when it differs from its
-    # argparse default.
-    assert base is not None
-    overrides: dict[str, Any] = {}
-    if args.mode is not None or float(args.tolerance) != 1.0e-6 or float(args.floor) != 0.0:
+    if _tolerance_flags_set(args):
+        default_tol = _override_tolerance(base.default_tolerance, args)
         overrides["default_tolerance"] = default_tol
-        overrides["time_tolerance"] = default_tol
         # Category defaults inherited from DEFAULT TOLERANCE follow -t too.
         for field_name in _CATEGORY_TOLERANCE_FIELDS:
             if getattr(base, field_name) == base.default_tolerance:
                 overrides[field_name] = default_tol
-    if float(args.coordinate_tolerance) != 1.0e-6:
-        overrides["coordinate_tolerance"] = coord_tol
+    if args.coordinate_tolerance is not None:
+        overrides["coordinate_tolerance"] = Tolerance(
+            ToleranceMode.ABSOLUTE,
+            args.coordinate_tolerance,
+            0.0,
+            use_old_floor=bool(args.use_old_floor),
+        )
     if args.exclude:
         overrides["exclude"] = base.exclude | frozenset(args.exclude)
     if args.case_sensitive:
@@ -482,21 +434,21 @@ def _options_from_args(args: argparse.Namespace) -> tuple[DiffOptions, list[str]
         overrides["show_all"] = True
     if args.match_coordinates:
         overrides["coordinate_matching"] = True
-    if float(args.matching_tolerance) != 1.0e-6:
-        overrides["matching_tolerance"] = float(args.matching_tolerance)
+    if args.matching_tolerance is not None:
+        overrides["matching_tolerance"] = args.matching_tolerance
     if args.allow_partial_match:
         overrides["require_unique_mapping"] = False
     if args.match_file_order:
         overrides["match_ids"] = False
     if args.ignore_nans:
         overrides["ignore_nans"] = True
-    if float(args.final_time_tolerance) != 0.0:
-        overrides["final_time_tolerance"] = final_tol
-    if _time_flags_set(args):
-        overrides["time_selection"] = time_sel
+    if args.final_time_tolerance is not None:
+        overrides["final_time_tolerance"] = Tolerance(
+            ToleranceMode.RELATIVE, args.final_time_tolerance, 0.0
+        )
+    overrides["time_selection"] = _override_time_selection(base._effective_time_selection(), args)
 
-    options = replace(base, **overrides) if overrides else base
-    return options, warnings
+    return replace(base, **overrides), warnings
 
 
 _CATEGORY_TOLERANCE_FIELDS = (
@@ -514,20 +466,55 @@ _CATEGORY_TOLERANCE_FIELDS = (
 )
 
 
-def _time_flags_set(args: argparse.Namespace) -> bool:
-    """Return ``True`` if any time-step selection flag was explicitly set."""
+def _tolerance_flags_set(args: argparse.Namespace) -> bool:
+    """Return true if any flag changing the default tolerance was given."""
     return (
-        args.start is not None
-        or int(args.stop) != -1
-        or int(args.increment) != 1
-        or int(args.time_step_offset) != 0
-        or bool(args.exclude_steps)
-        or bool(args.auto_step_offset)
-        or bool(args.match_step_offset)
-        or float(args.time_scale) != 1.0
-        or float(args.time_offset) != 0.0
-        or bool(args.interpolate)
+        args.mode is not None
+        or args.tolerance is not None
+        or args.floor is not None
+        or args.use_old_floor
     )
+
+
+def _override_tolerance(base: Tolerance, args: argparse.Namespace) -> Tolerance:
+    """Return *base* with the parts given on the command line replaced."""
+    changes: dict[str, Any] = {}
+    if args.mode is not None:
+        changes["mode"] = ToleranceMode.parse(args.mode)
+    if args.tolerance is not None:
+        changes["value"] = args.tolerance
+    if args.floor is not None:
+        changes["floor"] = args.floor
+    if args.use_old_floor:
+        changes["use_old_floor"] = True
+    return replace(base, **changes)
+
+
+def _override_time_selection(base: TimeSelection, args: argparse.Namespace) -> TimeSelection:
+    """Return *base* with the parts given on the command line replaced."""
+    changes: dict[str, Any] = {}
+    if args.start is not None:
+        changes["start"] = _parse_start(args.start)
+    if args.stop is not None:
+        changes["stop"] = args.stop
+    if args.increment is not None:
+        changes["increment"] = args.increment
+    if args.auto_step_offset:
+        changes["time_step_offset"] = STEP_OFFSET_AUTOMATIC
+    elif args.match_step_offset:
+        changes["time_step_offset"] = STEP_OFFSET_MATCH
+    elif args.time_step_offset is not None:
+        changes["time_step_offset"] = args.time_step_offset
+    if args.exclude_steps:
+        # Adds to the command file's steps, like -x.
+        changes["exclude_steps"] = base.exclude_steps | _parse_exclude_steps(args.exclude_steps)
+    if args.time_scale is not None:
+        changes["time_value_scale"] = args.time_scale
+    if args.time_offset is not None:
+        changes["time_value_offset"] = args.time_offset
+    if args.interpolate:
+        changes["interpolating"] = True
+    return replace(base, **changes)
 
 
 def _result_to_json(result: DiffResult) -> dict[str, object]:

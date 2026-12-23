@@ -458,6 +458,7 @@ def _iter_eligible_blocks(exo: ExodusFile, name: str, on: str, *, blocks_mode: s
         When ``blocks_mode="auto"`` blocks that do not define *name* are also
         skipped.
     """
+    from exodusii.core.entities import entity
     from exodusii.core.errors import ExodusLookupError
 
     eligible: list[int] = []
@@ -470,7 +471,8 @@ def _iter_eligible_blocks(exo: ExodusFile, name: str, on: str, *, blocks_mode: s
         if blocks_mode == BLOCKS_AUTO:
             # Skip blocks that don't define the variable (item 7)
             try:
-                names = exo.variable_names(on)
+                # Truth-table columns include blank names.
+                names = exo._variable_name_table(entity(on))
                 if not any(n.lower() == name.lower() for n in names):
                     # variable absent from the file entirely — skip silently
                     continue

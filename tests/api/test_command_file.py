@@ -14,9 +14,11 @@ import pytest
 import exodusii
 from exodusii.api.command_file import CommandFileError
 from exodusii.api.command_file import read_command_file
+from exodusii.api.diff import DiffOptions
 from exodusii.api.diff import diff
 from exodusii.api.writer import ExodusWriter
 from exodusii.core.entities import Entity
+from exodusii.core.tolerance import Tolerance
 from exodusii.core.tolerance import ToleranceMode
 
 
@@ -223,9 +225,7 @@ def test_loose_default_tolerance_makes_same(tmp_path: Path) -> None:
 from exodusii.api.command_file import ExodiffCommandFileReader  # noqa: E402
 from exodusii.api.command_file import YamlCommandFileReader  # noqa: E402
 from exodusii.api.command_file import command_file_reader  # noqa: E402
-from exodusii.api.diff import DiffOptions  # noqa: E402
 from exodusii.api.diff import TimeSelection  # noqa: E402
-from exodusii.core.tolerance import Tolerance  # noqa: E402
 
 
 def test_yaml_reader_basic(tmp_path: Path) -> None:
@@ -428,3 +428,12 @@ def test_exodiff_still_parses_via_factory(tmp_path: Path) -> None:
     cmd.write_text("NODAL VARIABLES\n\tDISPLX\n")
     opts = read_command_file(cmd).options
     assert opts.include_variables[Entity.NODE] == frozenset({"DISPLX"})
+
+
+def test_long_yaml_is_recognized_without_a_suffix(tmp_path: Path) -> None:
+    names = [f"VARIABLE_{index}" for index in range(100)]
+    options = DiffOptions(variable_tolerances={n: Tolerance(value=1.0e-5) for n in names})
+    path = tmp_path / "options"
+    path.write_text(options.to_yaml())
+    assert path.stat().st_size > 4096
+    assert read_command_file(path).options == options

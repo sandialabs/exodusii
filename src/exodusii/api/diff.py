@@ -1100,6 +1100,7 @@ def _compare_times(
         offset = _resolve_step_offset(times1, times2, ts.time_step_offset)
     except ValueError as exc:
         result.errors.append(str(exc))
+        result._steps = []
         return
     if n1 != n2:
         explained = (n1 - offset == n2) or ts.stop > 0 or ts.interpolating or ts.start == -1
@@ -1347,6 +1348,14 @@ def _compare_all_variables(
         result._steps if result._steps is not None else _steps_to_compare(exo1, exo2, opts, None)
     )
 
+    if opts.categories_specified is not None and not (
+        opts.categories_specified - {Entity.ELEMENT_BLOCK}
+    ):
+        # Easy to mistake for a real match, although exodiff does the same.
+        result.warnings.append(
+            "the command file has no VARIABLES sections; no variables were compared"
+        )
+
     # When coordinate matching is active, check sideset face ordinals and
     # emit warnings for any that changed after element remapping.
     if mesh_map is not None:
@@ -1488,7 +1497,7 @@ def _compare_nodal_variables(
         ]
         arr2 = np.array(rows2)
         # Reorder file-2 nodal array columns into file-1 node ordering.
-        if mesh_map is not None:
+        if mesh_map is not None and steps:
             arr2 = arr2[:, mesh_map.node_map_inv]
         vd = _compare_variable_series(
             np.array(rows1),
@@ -1551,8 +1560,9 @@ def _compare_block_variables(
         return
     block_entity = _BLOCK_LOCATION[ent]
     block_ids = exo1.block_ids(block_entity).tolist()
-    names1 = exo1.variable_names(ent)
-    names2 = exo2.variable_names(ent)
+    # Truth-table columns include blank names.
+    names1 = exo1._variable_name_table(ent)
+    names2 = exo2._variable_name_table(ent)
 
     # Build inverse block map: file-1 block id → file-2 block id.
     inv_block_map: dict[int, int] = {}
@@ -1678,13 +1688,20 @@ def _compare_set_variables(
 
     Node and side set entries are compared in sorted order, so storage
     order does not matter; their member lists must agree (a mesh error).
+    Differences in sets without variables to compare are only warnings, as in
+    exodiff.
     """
 
     names = _names_to_compare(exo1, exo2, ent, opts, result)
-    if not names:
-        return
+    problems = result.errors if names else result.warnings
     set_ids = exo1.set_ids(ent).tolist()
     set_ids2 = set(exo2.set_ids(ent).tolist())
+    for set_id in set_ids:
+        if set_id not in set_ids2:
+            result.warnings.append(f"{ent.value} {set_id} is in the first file but not the second")
+    for set_id in sorted(set_ids2.difference(set_ids)):
+        result.warnings.append(f"{ent.value} {set_id} is in the second file but not the first")
+
     names1 = exo1._variable_name_table(ent)
     names2 = exo2._variable_name_table(ent)
     node_map, elem_map = _set_maps(mesh_map)
@@ -1701,14 +1718,14 @@ def _compare_set_variables(
         keys1, order1 = sorted1
         keys2, order2 = sorted2
         if keys1.shape != keys2.shape:
-            result.errors.append(
+            problems.append(
                 f"{ent.value} {set_id}: entry count differs ({len(keys1)} != {len(keys2)})"
             )
             continue
         mismatch = np.nonzero(keys1 != keys2)[0]
         if len(mismatch):
             kind = "node list" if ent is Entity.NODE_SET else "side list"
-            result.errors.append(
+            problems.append(
                 f"{ent.value} {set_id}: {kind}s are not the same in the two files "
                 f"(first difference at sorted position {int(mismatch[0]) + 1})"
             )

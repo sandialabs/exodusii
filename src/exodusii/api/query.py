@@ -93,7 +93,8 @@ class QueryResult:
         * ``"entity"`` — the entity-type string (e.g. ``"global"``,
           ``"node"``, ``"element"``).
         * ``"time"`` — the resolved time value for spatial queries
-          (absent for full-history global queries).
+          (absent for full-history global queries, and for coordinates from
+          a file without time steps).
 
         Returns
         -------
@@ -307,6 +308,29 @@ def _query_global(
     return _structured(names, dense, metadata={"entity": Entity.GLOBAL.value})
 
 
+def _spatial_time(
+    exo: ExodusFile, selectors: tuple[VariableSelector, ...], time: TimeSelector
+) -> int | None:
+    """Return the selected time index, or ``None`` if there is none to select.
+
+    Reference coordinates do not depend on time, so they can be queried in a
+    file without time steps.
+    """
+
+    times = exo.times()
+    needs_time = any(selector.name.lower() != "coordinates" for selector in selectors)
+    if time is None and not len(times) and not needs_time:
+        return None
+    return resolve_time(times, time).index
+
+
+def _spatial_metadata(exo: ExodusFile, on: Entity, selection: int | None) -> dict[str, Any]:
+    metadata: dict[str, Any] = {"entity": on.value}
+    if selection is not None:
+        metadata["time"] = float(exo.times()[selection])
+    return metadata
+
+
 def _query_node(
     exo: ExodusFile,
     selectors: tuple[VariableSelector, ...],
@@ -314,7 +338,7 @@ def _query_node(
     time: TimeSelector,
     object_index: bool,
 ) -> npt.NDArray[np.void]:
-    selection = resolve_time(exo.times(), time)
+    selection = _spatial_time(exo, selectors, time)
     columns: list[npt.NDArray[np.float64]] = []
     names: list[str] = []
 
@@ -327,21 +351,18 @@ def _query_node(
             coords = exo.coordinates()
             _append_components(columns, names, coords, ("COORDX", "COORDY", "COORDZ"))
         elif selector.name.lower() == "displacements":
-            displacements = exo.displacements(time=selection.index)
+            displacements = exo.displacements(time=selection)
             _append_components(columns, names, displacements, ("DISPLX", "DISPLY", "DISPLZ"))
         else:
             columns.append(
                 np.asarray(
-                    exo.values(selector.name, on=Entity.NODE, time=selection.index),
-                    dtype=np.float64,
+                    exo.values(selector.name, on=Entity.NODE, time=selection), dtype=np.float64
                 )
             )
             names.append(_stored_name(exo, Entity.NODE, selector.name))
 
     dense = np.column_stack(columns) if columns else np.empty((exo.node_count, 0), dtype=np.float64)
-    return _structured(
-        names, dense, metadata={"entity": Entity.NODE.value, "time": selection.value}
-    )
+    return _structured(names, dense, metadata=_spatial_metadata(exo, Entity.NODE, selection))
 
 
 def _element_center_values(
@@ -369,7 +390,7 @@ def _query_element(
     time: TimeSelector,
     object_index: bool,
 ) -> npt.NDArray[np.void]:
-    selection = resolve_time(exo.times(), time)
+    selection = _spatial_time(exo, selectors, time)
     element_count = exo.element_count
     columns: list[npt.NDArray[np.float64]] = []
     names: list[str] = []
@@ -385,21 +406,18 @@ def _query_element(
             _append_components(columns, names, centers, ("COORDX", "COORDY", "COORDZ"))
         elif selector.name.lower() == "displacements":
             # Displacements averaged onto element centers.
-            displ = _element_center_values(exo, exo.displacements(time=selection.index))
+            displ = _element_center_values(exo, exo.displacements(time=selection))
             _append_components(columns, names, displ, ("DISPLX", "DISPLY", "DISPLZ"))
         else:
             columns.append(
                 np.asarray(
-                    exo.values(selector.name, on=Entity.ELEMENT, time=selection.index),
-                    dtype=np.float64,
+                    exo.values(selector.name, on=Entity.ELEMENT, time=selection), dtype=np.float64
                 )
             )
             names.append(_stored_name(exo, Entity.ELEMENT, selector.name))
 
     dense = np.column_stack(columns) if columns else np.empty((element_count, 0), dtype=np.float64)
-    return _structured(
-        names, dense, metadata={"entity": Entity.ELEMENT.value, "time": selection.value}
-    )
+    return _structured(names, dense, metadata=_spatial_metadata(exo, Entity.ELEMENT, selection))
 
 
 def _is_qualified(selector: VariableSelector) -> bool:

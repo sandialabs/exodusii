@@ -17,6 +17,7 @@ magnitude of the difference used for reporting.
 from __future__ import annotations
 
 import enum
+import math
 import struct
 from dataclasses import dataclass
 
@@ -287,6 +288,23 @@ class Tolerance:
             return abs(v1 - v2) < self.floor
         return abs(v1) <= self.floor and abs(v2) <= self.floor
 
+    @property
+    def _is_eigen(self) -> bool:
+        return self.mode in (
+            ToleranceMode.EIGEN_RELATIVE,
+            ToleranceMode.EIGEN_ABSOLUTE,
+            ToleranceMode.EIGEN_COMBINED,
+        )
+
+    def _same_infinity(self, v1: float, v2: float) -> bool:
+        """Compare values of which at least one is infinite.
+
+        The tolerance formulas cannot: ``inf > value * inf`` is false, so an
+        infinity would match everything.
+        """
+
+        return abs(v1) == abs(v2) if self._is_eigen else v1 == v2
+
     def diff(self, v1: float, v2: float) -> bool:
         """Return ``True`` if ``v1`` and ``v2`` differ by more than the tolerance.
 
@@ -301,6 +319,9 @@ class Tolerance:
           absolute.
         * ``ULPS_FLOAT`` / ``ULPS_DOUBLE`` — ULPs distance exceeds ``value``.
         * ``EIGEN_*`` — same as above but on magnitudes ``|v1|``, ``|v2|``.
+
+        An infinite value differs from everything but the same infinity (either
+        infinity in the ``EIGEN_*`` modes), whatever the tolerance.
 
         Parameters
         ----------
@@ -343,6 +364,8 @@ class Tolerance:
 
         if self._below_floor(v1, v2):
             return False
+        if math.isinf(v1) or math.isinf(v2):
+            return not self._same_infinity(v1, v2)
 
         av1, av2 = abs(v1), abs(v2)
         mode = self.mode
@@ -420,6 +443,8 @@ class Tolerance:
             return 0.0
         if self._below_floor(v1, v2):
             return 0.0
+        if math.isinf(v1) or math.isinf(v2):
+            return 0.0 if self._same_infinity(v1, v2) else math.inf
 
         av1, av2 = abs(v1), abs(v2)
         mode = self.mode
@@ -541,6 +566,11 @@ class Tolerance:
             else:  # pragma: no cover - all modes handled above
                 mask = active
 
+        infinite = np.isinf(ax) | np.isinf(ay)
+        if np.any(infinite):
+            same = ax == ay if self._is_eigen else x == y
+            mask = np.where(infinite, active & ~same, mask)
+
         return np.asarray(np.broadcast_to(mask, shape), dtype=bool)
 
     def delta_array(self, a: npt.ArrayLike, b: npt.ArrayLike) -> npt.NDArray[np.float64]:
@@ -588,10 +618,11 @@ class Tolerance:
 
         ax, ay = np.abs(x), np.abs(y)
 
-        if self.use_old_floor:
-            active = np.abs(x - y) >= self.floor
-        else:
-            active = (ax >= self.floor) | (ay >= self.floor)
+        with np.errstate(invalid="ignore"):
+            if self.use_old_floor:
+                active = np.abs(x - y) >= self.floor
+            else:
+                active = (ax >= self.floor) | (ay >= self.floor)
 
         if not np.any(active):
             return out
@@ -625,5 +656,10 @@ class Tolerance:
                 if flat_active[i]:
                     flat_out[i] = _ulps_distance(float(flat_x[i]), float(flat_y[i]), dtype=dtype)
             out = flat_out.reshape(x.shape)
+
+        infinite = np.isinf(ax) | np.isinf(ay)
+        if np.any(infinite):
+            same = ax == ay if self._is_eigen else x == y
+            out = np.where(infinite, np.where(active & ~same, np.inf, 0.0), out)
 
         return out
