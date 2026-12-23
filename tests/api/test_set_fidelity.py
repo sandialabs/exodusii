@@ -1,6 +1,6 @@
-# Copyright NTESS. See COPYRIGHT file for details.
+# Copyright NTESS. See LICENSE file for details.
 #
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Views
 
 """Repeated set entries, side sets of mixed shape, and ambiguous mesh matches."""
 

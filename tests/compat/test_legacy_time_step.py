@@ -1,6 +1,6 @@
-# Copyright NTESS. See COPYRIGHT file for details.
+# Copyright NTESS. See LICENSE file for details.
 #
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Views
 
 """Legacy 1-based time_step semantics (exodusii < 2)."""
 

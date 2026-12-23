@@ -1,6 +1,6 @@
-# Copyright NTESS. See COPYRIGHT file for details.
+# Copyright NTESS. See LICENSE file for details.
 #
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Views
 
 """Public entry points accept string entity names and modern reader objects."""
 

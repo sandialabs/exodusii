@@ -6,9 +6,9 @@ import os
 
 def add_python_license(file):
     license = """\
-# Copyright NTESS. See COPYRIGHT file for details.
+# Copyright NTESS. See LICENSE file for details.
 #
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Views
 
 """
     with open(file) as fh:
@@ -29,9 +29,9 @@ def add_python_license(file):
 
 def add_rst_license(file):
     license = """\
-.. Copyright NTESS. See COPYRIGHT file for details.
+.. Copyright NTESS. See LICENSE file for details.
 
-   SPDX-License-Identifier: MIT
+   SPDX-License-Identifier: BSD-2-Clause-Views
 
 """
     with open(file) as fh:

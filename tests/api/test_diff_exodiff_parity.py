@@ -1,6 +1,6 @@
-# Copyright NTESS. See COPYRIGHT file for details.
+# Copyright NTESS. See LICENSE file for details.
 #
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Views
 
 """SEACAS exodiff parity for :func:`exodusii.api.diff.diff` and the CLI.
 
