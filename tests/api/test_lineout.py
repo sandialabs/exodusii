@@ -189,3 +189,10 @@ def test_apply_rejects_header_that_does_not_match_data() -> None:
     data = np.array([[0.0, 0.5, 1.0], [1.0, 0.5, 2.0]])
     with pytest.raises(ValueError, match="4 names but data has 3 columns"):
         Lineout(y=0.5).apply(["COORDX", "COORDY", "COORDZ", "T"], data)
+
+
+def test_sort_is_by_x_then_y_and_stable() -> None:
+    header = ["COORDX", "COORDY", "T"]
+    data = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 2.0], [0.0, 0.0, 3.0], [-0.0, 0.0, 4.0]])
+    _, out = Lineout(x="x", y="y").apply(header, data)
+    assert out[:, 2].tolist() == [3.0, 4.0, 2.0, 1.0]

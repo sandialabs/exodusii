@@ -42,6 +42,7 @@ Coordinate-based mesh matching (Phase 4):
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -611,7 +612,7 @@ def _compare_variable_series(
 ) -> VariableDiff | None:
     """Compare two arrays (possibly multi-step) for one variable.
 
-    *scalar_test* uses :meth:`Tolerance.diff` (exodiff ``Diff``, used for
+    *scalar_test* uses :meth:`Tolerance.diff_pairs` (exodiff ``Diff``, used for
     global variables) instead of :meth:`Tolerance.diff_array` (exodiff
     ``Delta > value``, used for field variables).
 
@@ -640,12 +641,7 @@ def _compare_variable_series(
     any_nan = np.isnan(a) | np.isnan(b)
     with np.errstate(invalid="ignore"):
         delta = tol.delta_array(a, b)
-        if scalar_test:
-            exceeded_mask = (
-                np.vectorize(tol.diff, otypes=[bool])(a, b) if a.size else a.astype(bool)
-            )
-        else:
-            exceeded_mask = tol.diff_array(a, b)
+        exceeded_mask = tol.diff_pairs(a, b) if scalar_test else tol.diff_array(a, b)
         finite_diff = exceeded_mask & ~any_nan
     if ignore_nans:
         nan_mask = np.zeros_like(any_nan)
@@ -691,6 +687,80 @@ def _compare_variable_series(
         value1=v1,
         value2=v2,
     )
+
+
+# Values of each file held at once when comparing a variable's history.
+_COMPARE_BUFFER_VALUES = 2**20
+
+
+def _compare_steps(
+    read1: Callable[[int], np.ndarray],
+    read2: Callable[[int, float], np.ndarray],
+    tol: Tolerance,
+    steps: list[StepTriple],
+    *,
+    ent: Entity,
+    name: str,
+    block_id: int | None = None,
+    set_id: int | None = None,
+    ignore_nans: bool = False,
+) -> VariableDiff | None:
+    """Compare a field variable over *steps*, a bounded number at a time.
+
+    ``read1(step)`` and ``read2(step, proportion)`` return the values of one
+    step in the same entry order.  The result is that of comparing the whole
+    history with :func:`_compare_variable_series`.
+    """
+
+    def compare(
+        rows1: list[np.ndarray], rows2: list[np.ndarray], compared: list[StepTriple]
+    ) -> VariableDiff | None:
+        return _compare_variable_series(
+            np.array(rows1),
+            np.array(rows2),
+            tol,
+            ent=ent,
+            name=name,
+            block_id=block_id,
+            set_id=set_id,
+            ignore_nans=ignore_nans,
+            steps=compared,
+        )
+
+    if not steps:
+        return compare([], [], [])
+
+    worst: VariableDiff | None = None
+    rows1: list[np.ndarray] = []
+    rows2: list[np.ndarray] = []
+    held = 0
+    for position, (step1, step2, proportion) in enumerate(steps, start=1):
+        rows1.append(read1(step1))
+        rows2.append(read2(step2, proportion))
+        held += max(rows1[-1].size, rows2[-1].size)
+        if held < _COMPARE_BUFFER_VALUES and position < len(steps):
+            continue
+        current = compare(rows1, rows2, steps[position - len(rows1) : position])
+        worst = _worse(worst, current)
+        rows1, rows2, held = [], [], 0
+    return worst
+
+
+def _worse(first: VariableDiff | None, second: VariableDiff | None) -> VariableDiff | None:
+    """Combine the comparisons of an earlier and a later range of steps."""
+
+    if first is None or second is None:
+        return first or second
+
+    def rank(vd: VariableDiff) -> tuple[bool, float]:
+        # A difference in shape or a NaN wins, then the largest delta.
+        special = vd.max_delta == float("inf") and (
+            vd.value1 is None or vd.value2 is None or bool(np.isnan([vd.value1, vd.value2]).any())
+        )
+        return special, -1.0 if np.isnan(vd.max_delta) else vd.max_delta
+
+    kept = second if rank(second) > rank(first) else first
+    return replace(kept, exceeded=first.exceeded or second.exceeded)
 
 
 def diff(
@@ -1160,15 +1230,14 @@ def _surrounding_steps(
     if n == 0:
         return -1, -1, 0.0
 
-    def same(a: float, b: float) -> bool:
-        if time_tolerance is None or time_tolerance.mode is ToleranceMode.IGNORE:
-            return a == b
-        return not time_tolerance.diff(a, b)
-
     # Snapping first also catches values just outside the range (round-off).
-    for index, value in enumerate(times2):
-        if same(t, float(value)):
-            return index, index, 0.0
+    if time_tolerance is None or time_tolerance.mode is ToleranceMode.IGNORE:
+        matches = np.asarray(times2) == t
+    else:
+        matches = ~time_tolerance.diff_pairs(t, times2)
+    if matches.any():
+        index = int(np.argmax(matches))
+        return index, index, 0.0
     if t < float(times2[0]) or t > float(times2[-1]):
         return -1, -1, 0.0
 
@@ -1385,33 +1454,44 @@ def _record(result: DiffResult, opts: DiffOptions, vd: VariableDiff | None) -> N
         result.variable_diffs.append(vd)
 
 
-def _interp_values(
+def _step_reader(
     exo: ExodusFile,
     name: str,
     *,
     on: Entity,
-    lo: int,
-    hi: int,
-    prop: float,
     block_id: int | None = None,
     set_id: int | None = None,
-) -> np.ndarray:
-    """Fetch values at a (possibly interpolated) step in ``exo``.
+    order: np.ndarray | None = None,
+) -> Callable[[int], np.ndarray]:
+    """Return a function reading one step, with entries arranged by *order*."""
 
-    When ``prop == 0``, returns the values at step ``lo`` directly.
-    When ``prop > 0``, linearly interpolates between steps ``lo`` and ``hi``.
-    """
-    kw: dict = {"on": on, "time": lo}
-    if block_id is not None:
-        kw["block_id"] = block_id
-    if set_id is not None:
-        kw["set_id"] = set_id
-    v_lo = np.asarray(exo.values(name, **kw), dtype=np.float64)
-    if prop == 0.0 or lo == hi:
-        return v_lo
-    kw["time"] = hi
-    v_hi = np.asarray(exo.values(name, **kw), dtype=np.float64)
-    return v_lo + prop * (v_hi - v_lo)
+    def read(step: int) -> np.ndarray:
+        values = exo.values(name, on=on, time=step, block_id=block_id, set_id=set_id)
+        return values if order is None else values[order]
+
+    return read
+
+
+def _interpolated_step_reader(
+    exo: ExodusFile,
+    name: str,
+    *,
+    on: Entity,
+    block_id: int | None = None,
+    set_id: int | None = None,
+    order: np.ndarray | None = None,
+) -> Callable[[int, float], np.ndarray]:
+    """Like :func:`_step_reader`, for a step and a proportion towards the next."""
+
+    read_step = _step_reader(exo, name, on=on, block_id=block_id, set_id=set_id, order=order)
+
+    def read(step: int, proportion: float) -> np.ndarray:
+        values = read_step(step)
+        if proportion == 0.0:
+            return values
+        return values + proportion * (read_step(step + 1) - values)
+
+    return read
 
 
 def _names_to_compare(
@@ -1460,16 +1540,11 @@ def _compare_global_variables(
 ) -> None:
     for name in _names_to_compare(exo1, exo2, Entity.GLOBAL, opts, result):
         tol = opts.tolerance_for(name, Entity.GLOBAL)
-        values1 = np.array(
-            [float(exo1.values(name, on=Entity.GLOBAL, time=i1)) for i1, _lo, _p in steps]
-        )
+        values1 = exo1.values(name, on=Entity.GLOBAL)[[i1 for i1, _lo, _p in steps]]
+        history2 = exo2.values(name, on=Entity.GLOBAL)
         values2 = np.array(
             [
-                float(
-                    _interp_values(
-                        exo2, name, on=Entity.GLOBAL, lo=lo, hi=lo + (1 if p > 0 else 0), prop=p
-                    )
-                )
+                history2[lo] + p * (history2[lo + 1] - history2[lo]) if p > 0 else history2[lo]
                 for _i1, lo, p in steps
             ]
         )
@@ -1498,25 +1573,20 @@ def _compare_nodal_variables(
 ) -> None:
     for name in _names_to_compare(exo1, exo2, Entity.NODE, opts, result):
         tol = opts.tolerance_for(name, Entity.NODE)
-        rows1 = [exo1.values(name, on=Entity.NODE, time=i1) for i1, _lo, _p in steps]
-        rows2 = [
-            _interp_values(exo2, name, on=Entity.NODE, lo=lo, hi=lo + (1 if p > 0 else 0), prop=p)
-            for _i1, lo, p in steps
-        ]
-        arr2 = np.array(rows2)
-        # Reorder file-2 nodal array columns into file-1 node ordering.
-        if mesh_map is not None and steps:
-            arr2 = arr2[:, mesh_map.node_map_inv]
-        vd = _compare_variable_series(
-            np.array(rows1),
-            arr2,
+        vd = _compare_steps(
+            _step_reader(exo1, name, on=Entity.NODE),
+            _interpolated_step_reader(
+                exo2,
+                name,
+                on=Entity.NODE,
+                # File-2 nodes in file-1 order.
+                order=None if mesh_map is None else mesh_map.node_map_inv,
+            ),
             tol,
+            steps,
             ent=Entity.NODE,
             name=name,
-            block_id=None,
-            set_id=None,
             ignore_nans=opts.ignore_nans,
-            steps=steps,
         )
         _record(result, opts, vd)
 
@@ -1595,44 +1665,27 @@ def _compare_block_variables(
                     "(truth tables differ); not compared"
                 )
                 continue
+            # File-2 elements in file-1 order.
+            order: np.ndarray | None = None
+            if mesh_map is not None and block_entity is Entity.ELEMENT_BLOCK:
+                try:
+                    _perm, order = mesh_map.block_elem_perm(block_id2)
+                except Exception:
+                    order = None  # block offsets unavailable
             try:
-                rows1 = [
-                    exo1.values(name, on=ent, block_id=block_id, time=i1) for i1, _lo, _p in steps
-                ]
-                rows2 = [
-                    _interp_values(
-                        exo2,
-                        name,
-                        on=ent,
-                        lo=lo,
-                        hi=lo + (1 if p > 0 else 0),
-                        prop=p,
-                        block_id=block_id2,
-                    )
-                    for _i1, lo, p in steps
-                ]
+                vd = _compare_steps(
+                    _step_reader(exo1, name, on=ent, block_id=block_id),
+                    _interpolated_step_reader(exo2, name, on=ent, block_id=block_id2, order=order),
+                    tol,
+                    steps,
+                    ent=ent,
+                    name=name,
+                    block_id=block_id,
+                    ignore_nans=opts.ignore_nans,
+                )
             except Exception as exc:
                 result.errors.append(f"{ent.value} variable {name!r} block {block_id}: {exc}")
                 continue
-            arr2 = np.array(rows2)
-            # Reorder file-2 element array columns into file-1 element ordering.
-            if mesh_map is not None and block_entity is Entity.ELEMENT_BLOCK:
-                try:
-                    _perm, perm_inv = mesh_map.block_elem_perm(block_id2)
-                    arr2 = arr2[:, perm_inv]
-                except Exception:
-                    pass  # skip reorder if block offsets unavailable
-            vd = _compare_variable_series(
-                np.array(rows1),
-                arr2,
-                tol,
-                ent=ent,
-                name=name,
-                block_id=block_id,
-                set_id=None,
-                ignore_nans=opts.ignore_nans,
-                steps=steps,
-            )
             _record(result, opts, vd)
 
 
@@ -1757,43 +1810,21 @@ def _compare_set_variables(
                     "(truth tables differ); not compared"
                 )
                 continue
+            order1, order2 = alignment[set_id] or (None, None)
             try:
-                rows1 = [exo1.values(name, on=ent, set_id=set_id, time=i1) for i1, _lo, _p in steps]
-                rows2 = [
-                    _interp_values(
-                        exo2,
-                        name,
-                        on=ent,
-                        lo=lo,
-                        hi=lo + (1 if p > 0 else 0),
-                        prop=p,
-                        set_id=set_id,
-                    )
-                    for _i1, lo, p in steps
-                ]
+                vd = _compare_steps(
+                    _step_reader(exo1, name, on=ent, set_id=set_id, order=order1),
+                    _interpolated_step_reader(exo2, name, on=ent, set_id=set_id, order=order2),
+                    tol,
+                    steps,
+                    ent=ent,
+                    name=name,
+                    set_id=set_id,
+                    ignore_nans=opts.ignore_nans,
+                )
             except Exception as exc:
                 result.errors.append(f"{ent.value} variable {name!r} set {set_id}: {exc}")
                 continue
-
-            arr1 = np.array(rows1)
-            arr2 = np.array(rows2)
-            aligned = alignment[set_id]
-            if aligned is not None and arr1.ndim == 2 and arr2.ndim == 2:
-                order1, order2 = aligned
-                arr1 = arr1[:, order1]
-                arr2 = arr2[:, order2]
-
-            vd = _compare_variable_series(
-                arr1,
-                arr2,
-                tol,
-                ent=ent,
-                name=name,
-                block_id=None,
-                set_id=set_id,
-                ignore_nans=opts.ignore_nans,
-                steps=steps,
-            )
             _record(result, opts, vd)
 
 

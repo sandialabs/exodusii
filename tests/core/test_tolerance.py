@@ -206,3 +206,30 @@ def test_infinity_matches_only_itself(mode: ToleranceMode) -> None:
     deltas = [inf if differs else 0.0 for differs in expected]
     assert [tol.delta(x, y) for x, y in zip(a, b, strict=True)] == deltas
     assert tol.delta_array(a, b).tolist() == deltas
+
+
+@pytest.mark.parametrize("mode", list(ToleranceMode))
+@pytest.mark.parametrize("floor", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize("use_old_floor", [False, True])
+def test_diff_pairs_matches_diff(mode: ToleranceMode, floor: float, use_old_floor: bool) -> None:
+    inf, nan = float("inf"), float("nan")
+    values = np.array([0.0, -0.0, 0.5, 1.0, 1.0 + 1.0e-7, -1.0, 1.5, 1.0e300, -1.0e300, inf, nan])
+    a, b = (grid.ravel() for grid in np.meshgrid(values, values))
+    for value in (0.0, 0.5, 4.0):
+        tol = Tolerance(mode, value, floor, use_old_floor)
+        expected = [tol.diff(float(x), float(y)) for x, y in zip(a, b, strict=True)]
+        assert tol.diff_pairs(a, b).tolist() == expected
+
+
+@pytest.mark.parametrize("mode", [ToleranceMode.ULPS_FLOAT, ToleranceMode.ULPS_DOUBLE])
+def test_ulps_delta_array_matches_scalar_delta(mode: ToleranceMode) -> None:
+    values = np.array([0.0, -0.0, 0.5, 1.0, 1.0 + 1.0e-7, -1.0, 1.0e300, 5.0e-324])
+    a, b = (grid.ravel() for grid in np.meshgrid(values, values))
+    tol = Tolerance(mode, 4.0)
+    expected = [tol.delta(float(x), float(y)) for x, y in zip(a, b, strict=True)]
+    assert tol.delta_array(a, b).tolist() == expected
+
+
+def test_ulps_arrays_broadcast() -> None:
+    tol = Tolerance.make("ulps_double", 0)
+    assert tol.diff_array(1.0, [1.0, 2.0]).tolist() == [False, True]

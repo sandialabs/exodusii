@@ -20,6 +20,7 @@ import enum
 import math
 import struct
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -179,6 +180,26 @@ def _ulps_distance(a: float, b: float, *, dtype: str) -> float:
         return float(2 << 28)
 
     return float(abs(ia - ib))
+
+
+def _ulps_distances(
+    x: npt.NDArray[np.float64], y: npt.NDArray[np.float64], *, dtype: str
+) -> npt.NDArray[np.float64]:
+    """Vectorized :func:`_ulps_distance`."""
+
+    if dtype == "float":
+        fx: npt.NDArray[Any] = np.ascontiguousarray(x, dtype=np.float32)
+        fy: npt.NDArray[Any] = np.ascontiguousarray(y, dtype=np.float32)
+        ix, iy = fx.view(np.int32).astype(np.int64), fy.view(np.int32).astype(np.int64)
+    else:
+        fx, fy = np.ascontiguousarray(x), np.ascontiguousarray(y)
+        ix, iy = fx.view(np.int64), fy.view(np.int64)
+
+    same_sign = (ix < 0) == (iy < 0)
+    # Mixed signs could overflow; their distance is not used.
+    distance = np.abs(ix - np.where(same_sign, iy, ix)).astype(np.float64)
+    opposite = np.where(fx == fy, 0.0, float(2 << 28))  # +0 == -0
+    return np.where(same_sign, distance, opposite)
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,6 +545,33 @@ class Tolerance:
         array([ True,  True,  True,  True])
         """
 
+        return self._exceeds(a, b, inclusive=False)
+
+    def diff_pairs(self, a: npt.ArrayLike, b: npt.ArrayLike) -> npt.NDArray[np.bool_]:
+        """Return :meth:`diff` of every pair of values.
+
+        This differs from :meth:`diff_array` only for values exactly at a
+        limit, as exodiff's ``Diff()`` differs from ``Delta() > value``:
+        magnitudes equal to the floor are below it, and in the ``COMBINED``
+        modes a difference equal to the tolerance exceeds it.
+        """
+
+        return self._exceeds(a, b, inclusive=True)
+
+    def _ulps(
+        self, x: npt.NDArray[np.float64], y: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        shape = np.broadcast(x, y).shape
+        dtype = "float" if self.mode is ToleranceMode.ULPS_FLOAT else "double"
+        distances = _ulps_distances(
+            np.broadcast_to(x, shape), np.broadcast_to(y, shape), dtype=dtype
+        )
+        return distances.reshape(shape)
+
+    @np.errstate(divide="ignore", invalid="ignore", over="ignore")
+    def _exceeds(
+        self, a: npt.ArrayLike, b: npt.ArrayLike, *, inclusive: bool
+    ) -> npt.NDArray[np.bool_]:
         x = np.asarray(a, dtype=np.float64)
         y = np.asarray(b, dtype=np.float64)
         shape = np.broadcast(x, y).shape
@@ -535,7 +583,9 @@ class Tolerance:
 
         # Floor: entries below the floor are considered equal.
         if self.use_old_floor:
-            active = np.abs(x - y) >= self.floor
+            active = ~(np.abs(x - y) < self.floor) if inclusive else np.abs(x - y) >= self.floor
+        elif inclusive:
+            active = ~((ax <= self.floor) & (ay <= self.floor))
         else:
             active = (ax >= self.floor) | (ay >= self.floor)
 
@@ -547,24 +597,24 @@ class Tolerance:
         maxab = np.maximum(ax, ay)
         both_zero = (x == 0.0) & (y == 0.0)
 
-        with np.errstate(divide="ignore", invalid="ignore"):
-            if mode in (ToleranceMode.RELATIVE, ToleranceMode.EIGEN_RELATIVE):
-                num = np.abs(ax - ay) if mode is ToleranceMode.EIGEN_RELATIVE else np.abs(x - y)
-                exceeded = num > self.value * maxab
-                mask = active & ~both_zero & exceeded
-            elif mode is ToleranceMode.ABSOLUTE:
-                mask = active & (np.abs(x - y) > self.value)
-            elif mode is ToleranceMode.EIGEN_ABSOLUTE:
-                mask = active & (np.abs(ax - ay) > self.value)
-            elif mode in (ToleranceMode.COMBINED, ToleranceMode.EIGEN_COMBINED):
-                # Strict, as exodiff's Delta(a, b) > value (Diff() uses >=).
-                num = np.abs(ax - ay) if mode is ToleranceMode.EIGEN_COMBINED else np.abs(x - y)
-                denom = np.where(maxab > 1.0, maxab, 1.0)
-                mask = active & (num > denom * self.value)
-            elif mode in (ToleranceMode.ULPS_FLOAT, ToleranceMode.ULPS_DOUBLE):
-                mask = active & (self.delta_array(x, y) > self.value)
-            else:  # pragma: no cover - all modes handled above
-                mask = active
+        if mode in (ToleranceMode.RELATIVE, ToleranceMode.EIGEN_RELATIVE):
+            num = np.abs(ax - ay) if mode is ToleranceMode.EIGEN_RELATIVE else np.abs(x - y)
+            exceeded = num > self.value * maxab
+            mask = active & ~both_zero & exceeded
+        elif mode is ToleranceMode.ABSOLUTE:
+            mask = active & (np.abs(x - y) > self.value)
+        elif mode is ToleranceMode.EIGEN_ABSOLUTE:
+            mask = active & (np.abs(ax - ay) > self.value)
+        elif mode in (ToleranceMode.COMBINED, ToleranceMode.EIGEN_COMBINED):
+            # Strict, as exodiff's Delta(a, b) > value (Diff() uses >=).
+            num = np.abs(ax - ay) if mode is ToleranceMode.EIGEN_COMBINED else np.abs(x - y)
+            denom = np.where(maxab > 1.0, maxab, 1.0)
+            limit = denom * self.value
+            mask = active & (num >= limit if inclusive else num > limit)
+        elif mode in (ToleranceMode.ULPS_FLOAT, ToleranceMode.ULPS_DOUBLE):
+            mask = active & (self._ulps(x, y) > self.value)
+        else:  # pragma: no cover - all modes handled above
+            mask = active
 
         infinite = np.isinf(ax) | np.isinf(ay)
         if np.any(infinite):
@@ -573,7 +623,7 @@ class Tolerance:
 
         return np.asarray(np.broadcast_to(mask, shape), dtype=bool)
 
-    @np.errstate(divide="ignore", invalid="ignore")  # infinities are handled last
+    @np.errstate(divide="ignore", invalid="ignore", over="ignore")  # infinities are handled last
     def delta_array(self, a: npt.ArrayLike, b: npt.ArrayLike) -> npt.NDArray[np.float64]:
         """Return an element-wise ``delta`` array for two equal-shaped arrays.
 
@@ -646,16 +696,7 @@ class Tolerance:
             denom = np.where(maxab > 1.0, maxab, 1.0)
             out = np.where(active, num / denom, 0.0)
         elif mode in (ToleranceMode.ULPS_FLOAT, ToleranceMode.ULPS_DOUBLE):
-            # ULPs is inherently scalar (bit patterns); fall back to a loop.
-            dtype = "float" if mode is ToleranceMode.ULPS_FLOAT else "double"
-            flat_x = x.ravel()
-            flat_y = np.broadcast_to(y, x.shape).ravel()
-            flat_active = np.broadcast_to(active, x.shape).ravel()
-            flat_out = out.ravel().copy()
-            for i in range(flat_out.size):
-                if flat_active[i]:
-                    flat_out[i] = _ulps_distance(float(flat_x[i]), float(flat_y[i]), dtype=dtype)
-            out = flat_out.reshape(x.shape)
+            out = np.where(active, self._ulps(x, y), 0.0)
 
         infinite = np.isinf(ax) | np.isinf(ay)
         if np.any(infinite):
