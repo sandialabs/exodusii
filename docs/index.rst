@@ -1,7 +1,7 @@
 exodusii
 ========
 
-**Version:** |version| — **License:** BSD 2-Clause
+**Version:** |version| — **License:** BSD 3-Clause
 
 *A modern pure-Python interface for Sandia Exodus II finite-element databases.*
 

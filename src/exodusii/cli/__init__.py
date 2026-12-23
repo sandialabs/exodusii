@@ -1,5 +1,5 @@
-# Copyright NTESS. See LICENSE file for details.
+# Copyright NTESS. See COPYRIGHT file for details.
 #
-# SPDX-License-Identifier: BSD-2-Clause-Views
+# SPDX-License-Identifier: MIT
 
 """Command-line interfaces for :mod:`exodusii`."""

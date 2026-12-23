@@ -1,6 +1,6 @@
-# Copyright NTESS. See LICENSE file for details.
+# Copyright NTESS. See COPYRIGHT file for details.
 #
-# SPDX-License-Identifier: BSD-2-Clause-Views
+# SPDX-License-Identifier: MIT
 
 """``python -m exodusii install-skills`` -- install agent guidance and skills.
 

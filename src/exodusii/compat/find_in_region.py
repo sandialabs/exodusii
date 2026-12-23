@@ -1,6 +1,6 @@
-# Copyright NTESS. See LICENSE file for details.
+# Copyright NTESS. See COPYRIGHT file for details.
 #
-# SPDX-License-Identifier: BSD-2-Clause-Views
+# SPDX-License-Identifier: MIT
 
 """Legacy region data extraction (``exodusii.find_in_region`` in exodusii < 2).
 

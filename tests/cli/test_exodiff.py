@@ -1,6 +1,6 @@
-# Copyright NTESS. See LICENSE file for details.
+# Copyright NTESS. See COPYRIGHT file for details.
 #
-# SPDX-License-Identifier: BSD-2-Clause-Views
+# SPDX-License-Identifier: MIT
 
 """Tests for the ``exodiff`` command-line interface."""
 
