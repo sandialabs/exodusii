@@ -45,8 +45,8 @@ and uses semantic versioning once versioned releases are established.
 - `diff` warns about sets that are in only one file, about node and side sets
   with different members, and when a command file selects no variables.
 
-- License labels in the source headers, package metadata and docs now match the
-  `LICENSE` file (two-clause BSD).
+- The license is MIT throughout, as the source headers already said; `LICENSE`,
+  the package metadata and the docs said BSD.
 
 ### Performance
 
